@@ -1,4 +1,4 @@
-"""Local HTTP + BlueZ bridge server for MiBuds Linux."""
+"""Local HTTP + Windows Bluetooth bridge server for MiBuds Windows."""
 
 from __future__ import annotations
 
@@ -8,13 +8,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 from pathlib import Path
+import sys
 import threading
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from controllers.bluetooth.redmi_buds_8_pro import RedmiBuds8ProService
 
-ROOT_DIR = Path(__file__).resolve().parent
+# Guard against broken Windows Registry MIME mappings (e.g. .js -> text/plain)
+mimetypes.add_type("application/javascript; charset=utf-8", ".js")
+mimetypes.add_type("text/css; charset=utf-8", ".css")
+mimetypes.add_type("text/html; charset=utf-8", ".html")
+mimetypes.add_type("image/png", ".png")
+mimetypes.add_type("image/x-icon", ".ico")
+mimetypes.add_type("image/svg+xml", ".svg")
+
+
+def get_bundle_root() -> Path:
+    """Return project root both when running from source and when frozen by PyInstaller."""
+    if hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    return Path(__file__).resolve().parent
+
+
+ROOT_DIR = get_bundle_root()
 UI_DIR = ROOT_DIR / "web_ui"
 ASSETS_DIR = ROOT_DIR / "assets"
 
@@ -58,7 +75,19 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
     def _send_file(self, path: Path) -> None:
         data = path.read_bytes()
-        ctype, _ = mimetypes.guess_type(str(path))
+        suffix = path.suffix.lower()
+        explicit_types = {
+            ".js": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".html": "text/html; charset=utf-8",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+            ".svg": "image/svg+xml",
+            ".json": "application/json; charset=utf-8",
+        }
+        ctype = explicit_types.get(suffix)
+        if not ctype:
+            ctype, _ = mimetypes.guess_type(str(path))
         if not ctype:
             ctype = "application/octet-stream"
         self.send_response(HTTPStatus.OK)
@@ -87,8 +116,23 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if path == "/api/bluetooth/scan":
             query = parse_qs(parsed.query)
             active = query.get("active", ["0"])[0] in ("1", "true", "yes")
-            devices = self.server.service.scan_bluetooth_devices(active_discovery=active)
+            devices = self.server.service.scan_bluetooth_devices(
+                allow_pnp_fallback=not active,
+                active_discovery=active,
+            )
             self._send_json(HTTPStatus.OK, {"devices": devices, "state": self.server.service.get_state()})
+            return
+
+        if path == "/favicon.ico":
+            icon_ico = _safe_resolve(ASSETS_DIR, "icon.ico")
+            if icon_ico:
+                self._send_file(icon_ico)
+                return
+            icon_png = _safe_resolve(ASSETS_DIR, "icon.png")
+            if icon_png:
+                self._send_file(icon_png)
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Icon not found"})
             return
 
         if path.startswith("/assets/"):
@@ -207,13 +251,13 @@ def start_background_server(
     svc = service or RedmiBuds8ProService()
     httpd = _EarbudsHTTPServer((host, port), svc)
     bound_port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="mibuds-http")
     thread.start()
     return httpd, thread, bound_port
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MiBuds Linux Backend Server")
+    parser = argparse.ArgumentParser(description="MiBuds Windows Backend Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-bt-scan", action="store_true")
@@ -221,7 +265,7 @@ def main() -> None:
 
     svc = RedmiBuds8ProService(enable_bluetooth_auto=not args.no_bt_scan)
     httpd = _EarbudsHTTPServer((args.host, args.port), svc)
-    print(f"MiBuds Linux server listening on http://{args.host}:{args.port}")
+    print(f"MiBuds Windows server listening on http://{args.host}:{args.port}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

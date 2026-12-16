@@ -302,9 +302,9 @@
     const isLive = device.mode === "live" && Boolean(device.connected);
 
     // Header & Hero
-    const displayTitle = device.name || "MiBuds Linux";
+    const displayTitle = device.name || "MiBuds Windows";
     $("#device-title").textContent = displayTitle;
-    document.title = isLive ? `${displayTitle} — MiBuds Linux` : "MiBuds Linux";
+    document.title = isLive ? `${displayTitle} — MiBuds Windows` : "MiBuds Windows";
 
     const livePill = $("#live-pill");
     const liveText = $("#live-pill-text");
@@ -333,7 +333,7 @@
           : (anyInEar ? " · In ear" : " · Out of ear");
       $("#connection-status-text").textContent = `Connected${wearSuffix}`;
     } else {
-      $("#connection-status-text").textContent = bluetooth.status_message || (bluetooth.scanning ? "Scanning BlueZ..." : "Disconnected");
+      $("#connection-status-text").textContent = bluetooth.status_message || (bluetooth.scanning ? "Scanning Bluetooth..." : "Disconnected");
     }
 
     // Disconnected onboarding banner
@@ -383,7 +383,7 @@
       });
     }
 
-    // Immersive commute (audio played natively via PipeWire/GStreamer in backend)
+    // Immersive commute (audio played natively via Windows winmm waveOut in backend)
     $("#immersive-commute-card").classList.toggle("hidden", isLive && capabilities.immersive_commute === false);
     const activeCommute = isLive && immersive_commute && immersive_commute !== "off";
     $("#immersive-commute-value").textContent = activeCommute ? (IMMERSIVE_LABELS[immersive_commute] || "Off") : "Off";
@@ -415,15 +415,15 @@
       $("#overview-audio-summary").textContent = "Spatial audio and equalizer presets";
       $("#overview-additional-summary").textContent = "In-ear detection, dual connection, wearing status";
       $("#home-fw-subtitle").textContent = "Connect earbuds to read firmware";
-      $("#overview-bt-summary").textContent = "BlueZ RFCOMM session & packet monitor";
+      $("#overview-bt-summary").textContent = "Windows RFCOMM session & packet monitor";
       $("#overview-device-summary").textContent = "Theme (Dark / Light / Custom) & hardware info";
     }
 
     // Firmware info screen
     $("#fw-version-big").textContent = isLive ? (device.firmware || "Unknown") : "—";
     $("#fw-status-text").textContent = isLive
-      ? "For safety, OTA firmware flashing is intentionally disabled on Linux. Use the official Xiaomi Earbuds mobile app to install firmware updates."
-      : "Connect your earphones to read their installed firmware version. For safety, OTA firmware flashing is intentionally disabled on Linux — use the official Xiaomi Earbuds mobile app to update firmware.";
+      ? "For safety, OTA firmware flashing is intentionally disabled on Windows. Use the official Xiaomi Earbuds mobile app to install firmware updates."
+      : "Connect your earphones to read their installed firmware version. For safety, OTA firmware flashing is intentionally disabled on Windows — use the official Xiaomi Earbuds mobile app to update firmware.";
 
     // Gestures screen values
     ["single", "double", "triple", "hold", "swipe"].forEach((g) => {
@@ -493,8 +493,8 @@
     $$(".color-dot").forEach((dot) => dot.classList.toggle("selected", dot.dataset.color === color));
     $("#toggle-show-case").setAttribute("aria-checked", String(Boolean(battery.show_case)));
 
-    // Manage / BlueZ diagnostics
-    $("#bt-mode-badge").textContent = isLive ? "BlueZ RFCOMM Live" : (isBusy ? "Working..." : "Disconnected");
+    // Manage / Windows Bluetooth diagnostics
+    $("#bt-mode-badge").textContent = isLive ? "Windows RFCOMM Live" : (isBusy ? "Working..." : "Disconnected");
     $("#bt-mac-val").textContent = device.mac_address || "—";
     $("#bt-chan-val").textContent = device.rfcomm_channel ? `Channel ${device.rfcomm_channel}` : "—";
     $("#bt-auth-val").textContent = isLive
@@ -593,7 +593,7 @@
       metaDiv.className = "bt-device-meta";
       const isPaired = d.paired !== false;
       const statusLabel = d.connected
-        ? "Connected in BlueZ"
+        ? "Connected in Windows"
         : (isPaired ? "Paired" : "Nearby (unpaired)");
       const supportTag = d.supported ? " · Xiaomi/Redmi" : "";
       metaDiv.textContent = `${d.address} · ${statusLabel}${supportTag}`;
@@ -610,7 +610,7 @@
         repairBtn.type = "button";
         repairBtn.disabled = Boolean(isBusy);
         repairBtn.className = "mi-pill-btn";
-        repairBtn.title = "Forget old BlueZ pairing and pair again (put earbuds in pairing mode first)";
+        repairBtn.title = "Forget old Windows pairing and pair again (put earbuds in pairing mode first)";
         repairBtn.textContent = "Re-pair";
         repairBtn.addEventListener("click", () => runAction(async () => {
           showToast(`Re-pairing ${d.name}... keep earbuds in pairing mode`);
@@ -771,7 +771,7 @@
 
     // Onboarding banner buttons
     $("#btn-banner-connect").addEventListener("click", () => runAction(async () => {
-      showToast("Scanning BlueZ & connecting...");
+      showToast("Scanning Windows Bluetooth & connecting...");
       const st = await apiPost("/api/bluetooth/connect", {});
       renderState(st);
       if (st.bluetooth.last_error) showToast(st.bluetooth.last_error);
@@ -1043,7 +1043,7 @@
       renderState(await apiPost("/api/additional-settings", { show_case: !appState.battery.show_case }));
     }));
 
-    // Manage / BlueZ controls
+    // Manage / Windows Bluetooth controls
     $("#btn-bt-scan").addEventListener("click", () => runAction(async () => {
       showToast("Scanning nearby Bluetooth devices (6s)...");
       const res = await apiGet("/api/bluetooth/scan?active=1");
@@ -1051,7 +1051,7 @@
       showToast(`Scan complete (${res.devices.length} device(s) found)`);
     }));
     $("#btn-bt-connect").addEventListener("click", () => runAction(async () => {
-      showToast("Scanning & connecting via BlueZ...");
+      showToast("Scanning & connecting via Windows Bluetooth...");
       const st = await apiPost("/api/bluetooth/connect", {});
       renderState(st);
       if (st.bluetooth.last_error) showToast(st.bluetooth.last_error);

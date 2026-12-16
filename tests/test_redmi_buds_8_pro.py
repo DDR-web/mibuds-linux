@@ -198,7 +198,10 @@ class RedmiBuds8ProProtocolTests(unittest.TestCase):
                     )
                 return (0, "")
 
-            with patch.object(svc, "_run_bluetoothctl", side_effect=fake_btctl):
+            with (
+                patch("controllers.bluetooth.redmi_buds_8_pro.sys.platform", "linux"),
+                patch.object(svc, "_run_bluetoothctl", side_effect=fake_btctl),
+            ):
                 devs = svc.scan_bluetooth_devices(active_discovery=True, discovery_seconds=4)
 
             self.assertEqual([d["name"] for d in devs], ["REDMI Buds 8 Pro", "Speaker Box"])

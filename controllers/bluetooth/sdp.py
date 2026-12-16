@@ -1,9 +1,11 @@
 """Bounded SDP lookup through Windows Winsock or Linux BlueZ (no BT packages).
 
-The PowerShell child isolates blocking native SDP calls so cancellation kills
-and reaps the actual query, including WSALookupServiceBegin. Works when frozen.
+A lightweight child process isolates blocking native SDP calls so cancellation
+kills and reaps the actual query, including WSALookupServiceBegin. Works both
+from source and when frozen with PyInstaller.
 """
-import base64
+import ctypes
+from pathlib import Path
 import re
 import socket
 import subprocess
@@ -23,84 +25,198 @@ SERVICE_UUIDS = (
     "00001101-0000-1000-8000-00805f9b34fb",
 )
 
-# WSAQUERYSETW uses native pointer alignment; SOCKADDR_BTH uses pack(1).
-_WINDOWS_QUERY = r'''
-$ErrorActionPreference = 'Stop'
-try {
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class MiBudsSdp {
- [StructLayout(LayoutKind.Sequential, Pack=1)]
- struct Bth { public ushort family; public ulong address; public Guid service; public uint port; }
- [StructLayout(LayoutKind.Sequential)]
- struct Addr { public IntPtr ptr; public int length; }
- [StructLayout(LayoutKind.Sequential)]
- struct Cs { public Addr local; public Addr remote; public int type; public int protocol; }
- [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
- struct Query {
-  public uint size; public IntPtr name; public IntPtr service; public IntPtr version;
-  public IntPtr comment; public uint ns; public IntPtr provider;
-  [MarshalAs(UnmanagedType.LPWStr)] public string context;
-  public uint protocols; public IntPtr protocolList; public IntPtr query;
-  public uint addresses; public IntPtr addressList; public uint flags; public IntPtr blob;
- }
- [DllImport("ws2_32.dll")] static extern int WSAStartup(ushort v, IntPtr data);
- [DllImport("ws2_32.dll")] static extern int WSACleanup();
- [DllImport("ws2_32.dll")] static extern int WSAGetLastError();
- [DllImport("ws2_32.dll", CharSet=CharSet.Unicode)] static extern int WSAAddressToStringW(ref Bth a, uint n, IntPtr info, System.Text.StringBuilder s, ref uint len);
- [DllImport("ws2_32.dll", CharSet=CharSet.Unicode)] static extern int WSALookupServiceBeginW(ref Query q, uint flags, out IntPtr handle);
- [DllImport("ws2_32.dll", CharSet=CharSet.Unicode)] static extern int WSALookupServiceNextW(IntPtr handle, uint flags, ref uint size, IntPtr result);
- [DllImport("ws2_32.dll")] static extern int WSALookupServiceEnd(IntPtr handle);
- static Exception Error() { return new System.ComponentModel.Win32Exception(WSAGetLastError()); }
- public static int Resolve(string mac, string uuid) {
-  IntPtr data=Marshal.AllocHGlobal(512), guid=Marshal.AllocHGlobal(16), handle=IntPtr.Zero;
-  bool started=false;
-  try {
-   int err=WSAStartup(0x202,data); if(err!=0) throw new System.ComponentModel.Win32Exception(err); started=true;
-   ulong address=Convert.ToUInt64(mac.Replace(":",""),16);
-   Bth peer=new Bth { family=32, address=address };
-   var context=new System.Text.StringBuilder(128); uint length=128;
-   if(WSAAddressToStringW(ref peer,(uint)Marshal.SizeOf(typeof(Bth)),IntPtr.Zero,context,ref length)!=0) throw Error();
-   Marshal.StructureToPtr(new Guid(uuid),guid,false);
-   Query query=new Query { size=(uint)Marshal.SizeOf(typeof(Query)), service=guid, ns=16, context=context.ToString() };
-   if(WSALookupServiceBeginW(ref query,0x1000,out handle)!=0) {
-    int code=WSAGetLastError(); if(code==10108 || code==10110 || code==10102) return 0; throw new System.ComponentModel.Win32Exception(code);
-   }
-   uint capacity=4096;
-   while(true) {
-    IntPtr buffer=Marshal.AllocHGlobal((int)capacity);
-    try {
-     Marshal.WriteInt32(buffer,Marshal.SizeOf(typeof(Query)));
-     uint size=capacity;
-     if(WSALookupServiceNextW(handle,0x100,ref size,buffer)!=0) {
-      int code=WSAGetLastError();
-      if(code==10014 && size>capacity && size<=1048576) { capacity=size; continue; }
-      if(code==10110 || code==10102 || code==10108) return 0;
-      throw new System.ComponentModel.Win32Exception(code);
-     }
-     Query result=(Query)Marshal.PtrToStructure(buffer,typeof(Query));
-     for(int i=0;i<result.addresses;i++) {
-      Cs cs=(Cs)Marshal.PtrToStructure(IntPtr.Add(result.addressList,i*Marshal.SizeOf(typeof(Cs))),typeof(Cs));
-      // Windows providers may report the endpoint in LocalAddr or RemoteAddr.
-      foreach(Addr a in new Addr[] {cs.remote,cs.local}) {
-       if(a.ptr==IntPtr.Zero || a.length<Marshal.SizeOf(typeof(Bth))) continue;
-       Bth endpoint=(Bth)Marshal.PtrToStructure(a.ptr,typeof(Bth));
-       if(endpoint.family==32 && endpoint.address==address && endpoint.port>=1 && endpoint.port<=30 && cs.protocol==3) return (int)endpoint.port;
-      }
-     }
-    } finally { Marshal.FreeHGlobal(buffer); }
-   }
-  } finally {
-   if(handle!=IntPtr.Zero) WSALookupServiceEnd(handle);
-   if(started) WSACleanup(); Marshal.FreeHGlobal(guid); Marshal.FreeHGlobal(data);
-  }
- }
-}
-'@
-[MiBudsSdp]::Resolve('__ADDRESS__', '__UUID__')
-} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
-'''
+# Winsock Bluetooth SDP constants
+_AF_BTH = 32
+_BTHPROTO_RFCOMM = 3
+_NS_BTH = 16
+_LUP_RETURN_ADDR = 0x0100
+_LUP_FLUSHCACHE = 0x1000
+_WSA_NO_MORE_ERRORS = frozenset({10102, 10108, 10110})  # WSAENOMORE, WSASERVICE_NOT_FOUND, WSA_E_NO_MORE
+_WSAEFAULT = 10014
+
+
+# SOCKADDR_BTH uses pack(1); WSAQUERYSETW and CSADDR_INFO use native alignment.
+class _SOCKADDR_BTH(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("addressFamily", ctypes.c_uint16),
+        ("btAddr", ctypes.c_uint64),
+        ("serviceClassId", ctypes.c_ubyte * 16),
+        ("port", ctypes.c_uint32),
+    ]
+
+
+class _SOCKET_ADDRESS(ctypes.Structure):
+    _fields_ = [
+        ("lpSockaddr", ctypes.c_void_p),
+        ("iSockaddrLength", ctypes.c_int),
+    ]
+
+
+class _CSADDR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("LocalAddr", _SOCKET_ADDRESS),
+        ("RemoteAddr", _SOCKET_ADDRESS),
+        ("iSocketType", ctypes.c_int),
+        ("iProtocol", ctypes.c_int),
+    ]
+
+
+class _WSAQUERYSETW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("lpszServiceInstanceName", ctypes.c_wchar_p),
+        ("lpServiceClassId", ctypes.c_void_p),
+        ("lpVersion", ctypes.c_void_p),
+        ("lpszComment", ctypes.c_wchar_p),
+        ("dwNameSpace", ctypes.c_uint32),
+        ("lpNSProviderId", ctypes.c_void_p),
+        ("lpszContext", ctypes.c_wchar_p),
+        ("dwNumberOfProtocols", ctypes.c_uint32),
+        ("lpafpProtocols", ctypes.c_void_p),
+        ("lpszQueryString", ctypes.c_wchar_p),
+        ("dwNumberOfCsAddrs", ctypes.c_uint32),
+        ("lpcsaBuffer", ctypes.POINTER(_CSADDR_INFO)),
+        ("dwOutputFlags", ctypes.c_uint32),
+        ("lpBlob", ctypes.c_void_p),
+    ]
+
+
+def resolve_windows_sdp_native(address: str, service_uuid: str, *, flush_cache: bool = True) -> int | None:
+    """Resolve an RFCOMM channel directly via Windows ws2_32.dll (no PowerShell/csc)."""
+    if sys.platform != "win32" or not hasattr(ctypes, "WinDLL"):
+        raise OSError("Windows Winsock SDP is only available on Windows")
+    if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", address):
+        raise ValueError("Invalid Bluetooth address")
+    guid_bytes = UUID(service_uuid).bytes_le
+
+    ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+    ws2.WSAStartup.argtypes = [ctypes.c_uint16, ctypes.c_void_p]
+    ws2.WSAStartup.restype = ctypes.c_int
+    ws2.WSACleanup.argtypes = []
+    ws2.WSACleanup.restype = ctypes.c_int
+    ws2.WSAGetLastError.argtypes = []
+    ws2.WSAGetLastError.restype = ctypes.c_int
+    ws2.WSAAddressToStringW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    ws2.WSAAddressToStringW.restype = ctypes.c_int
+    ws2.WSALookupServiceBeginW.argtypes = [
+        ctypes.POINTER(_WSAQUERYSETW),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ws2.WSALookupServiceBeginW.restype = ctypes.c_int
+    ws2.WSALookupServiceNextW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    ws2.WSALookupServiceNextW.restype = ctypes.c_int
+    ws2.WSALookupServiceEnd.argtypes = [ctypes.c_void_p]
+    ws2.WSALookupServiceEnd.restype = ctypes.c_int
+
+    def _win_err(code: int) -> OSError:
+        win_error = getattr(ctypes, "WinError", None)
+        return win_error(code) if win_error is not None else OSError(f"Winsock error {code}")
+
+    wsa_data = ctypes.create_string_buffer(512)
+    err = ws2.WSAStartup(0x0202, wsa_data)
+    if err != 0:
+        raise _win_err(err)
+
+    handle = ctypes.c_void_p(0)
+    try:
+        bt_addr = int(address.replace(":", ""), 16)
+        peer = _SOCKADDR_BTH(addressFamily=_AF_BTH, btAddr=bt_addr)
+        context_buf = ctypes.create_unicode_buffer(128)
+        context_len = ctypes.c_uint32(128)
+        if ws2.WSAAddressToStringW(
+            ctypes.byref(peer),
+            ctypes.sizeof(peer),
+            None,
+            context_buf,
+            ctypes.byref(context_len),
+        ) != 0:
+            raise _win_err(ws2.WSAGetLastError())
+
+        guid_buf = (ctypes.c_ubyte * 16).from_buffer_copy(guid_bytes)
+        query = _WSAQUERYSETW()
+        query.dwSize = ctypes.sizeof(_WSAQUERYSETW)
+        query.lpServiceClassId = ctypes.addressof(guid_buf)
+        query.dwNameSpace = _NS_BTH
+        query.lpszContext = context_buf.value
+
+        begin_flags = _LUP_FLUSHCACHE if flush_cache else 0
+        if ws2.WSALookupServiceBeginW(ctypes.byref(query), begin_flags, ctypes.byref(handle)) != 0:
+            code = ws2.WSAGetLastError()
+            if code in _WSA_NO_MORE_ERRORS:
+                return None
+            raise _win_err(code)
+
+        capacity = 4096
+        bth_size = ctypes.sizeof(_SOCKADDR_BTH)
+        while True:
+            buf = ctypes.create_string_buffer(capacity)
+            size = ctypes.c_uint32(capacity)
+            if ws2.WSALookupServiceNextW(handle, _LUP_RETURN_ADDR, ctypes.byref(size), buf) != 0:
+                code = ws2.WSAGetLastError()
+                if code == _WSAEFAULT and size.value > capacity and size.value <= 1048576:
+                    capacity = size.value
+                    continue
+                if code in _WSA_NO_MORE_ERRORS:
+                    return None
+                raise _win_err(code)
+
+            result = _WSAQUERYSETW.from_buffer(buf)
+            for idx in range(result.dwNumberOfCsAddrs):
+                cs = result.lpcsaBuffer[idx]
+                # Windows providers may report the endpoint in RemoteAddr or LocalAddr.
+                for addr in (cs.RemoteAddr, cs.LocalAddr):
+                    if not addr.lpSockaddr or addr.iSockaddrLength < bth_size:
+                        continue
+                    endpoint = _SOCKADDR_BTH.from_address(addr.lpSockaddr)
+                    if (
+                        endpoint.addressFamily == _AF_BTH
+                        and endpoint.btAddr == bt_addr
+                        and 1 <= endpoint.port <= 30
+                        and cs.iProtocol == _BTHPROTO_RFCOMM
+                    ):
+                        return int(endpoint.port)
+    finally:
+        if handle.value:
+            ws2.WSALookupServiceEnd(handle)
+        ws2.WSACleanup()
+
+
+def _windows_sdp_worker_command(address: str, service_uuid: str) -> list[str]:
+    """Build a fast, CWD-independent child process command for Windows Winsock SDP."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--sdp-resolve", address, service_uuid]
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        sibling = exe.with_name("python.exe")
+        if sibling.is_file():
+            exe = sibling
+    return [str(exe), str(Path(__file__).resolve()), address, service_uuid]
+
+
+def run_sdp_cli(address: str, service_uuid: str) -> int:
+    """Entrypoint invoked by the isolated Windows SDP helper subprocess."""
+    try:
+        channel = resolve_windows_sdp_native(address, service_uuid, flush_cache=True)
+        sys.stdout.write(f"{channel or 0}\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.stderr.flush()
+        return 1
 
 
 class PlatformBackend:
@@ -117,10 +233,9 @@ class PlatformBackend:
         if sys.platform.startswith("linux"):
             return self._resolve_linux_channel(address, service_uuid, timeout, cancel)
         deadline = time.monotonic() + timeout
-        script = _WINDOWS_QUERY.replace("__ADDRESS__", address).replace("__UUID__", service_uuid)
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        cmd = _windows_sdp_worker_command(address, service_uuid)
         with subprocess.Popen(
-            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            cmd,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000,
         ) as process:
             try:
@@ -200,6 +315,11 @@ class PlatformBackend:
                 process.communicate()
 
     def create_rfcomm_socket(self):
+        if not hasattr(socket, "AF_BLUETOOTH") or not hasattr(socket, "BTPROTO_RFCOMM"):
+            raise OSError(
+                "This Python build lacks AF_BLUETOOTH/RFCOMM socket support. "
+                "Install official Python 3.10+ for Windows from python.org."
+            )
         return socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
 
 
@@ -250,3 +370,10 @@ def _linux_record_channel(output, service_uuid):
     if len(channels) > 1:
         raise OSError("Ambiguous RFCOMM channels for the requested service UUID")
     return next(iter(channels), None)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.stderr.write("Usage: sdp.py <MAC> <SERVICE_UUID>\n")
+        sys.exit(2)
+    sys.exit(run_sdp_cli(sys.argv[1], sys.argv[2]))

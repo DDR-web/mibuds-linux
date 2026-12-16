@@ -27,8 +27,9 @@ class BluetoothDevice:
 # ─────────────────────────────────────────────────────────────────────────────
 POWERSHELL_DISCOVERY_SCRIPT = r"""
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-$bt = Get-PnpDevice -Class Bluetooth | Where-Object { $_.Status -eq 'OK' }
+$bt = Get-PnpDevice -Class Bluetooth | Where-Object { $_.Status -eq 'OK' -and $_.InstanceId -like 'BTHENUM\DEV_*' }
 $results = foreach ($d in $bt) {
     $isConn = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_IsConnected' -ErrorAction SilentlyContinue).Data
     if ($isConn -eq $true) {
@@ -162,7 +163,7 @@ class BluetoothDiscovery:
             text=True,
             encoding="utf-8",
             errors="ignore",
-            timeout=5,
+            timeout=8,
             stderr=subprocess.PIPE,
             creationflags=creation_flags
         ).strip()

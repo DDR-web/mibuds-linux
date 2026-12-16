@@ -29,6 +29,7 @@ cp "$ROOT_DIR/assets/locales/en.json" "$STAGE_DIR/opt/$PKG_NAME/assets/locales/"
 cp -r "$ROOT_DIR/assets/xiaomi_8_pro" "$STAGE_DIR/opt/$PKG_NAME/assets/"
 cp "$ROOT_DIR/mibuds_server.py" "$STAGE_DIR/opt/$PKG_NAME/"
 cp "$ROOT_DIR/mibuds_app.py" "$STAGE_DIR/opt/$PKG_NAME/"
+cp "$ROOT_DIR/mibuds_linux_gtk.py" "$STAGE_DIR/opt/$PKG_NAME/"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/opt/$PKG_NAME/"
 
 # Strip compiled Python caches from package payload

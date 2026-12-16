@@ -30,7 +30,7 @@
   --toast-fg: #F5F5F7;
   --hex-color: #66B0FF;
   --card-radius: 22px;
-  --font-sans: "MiSans", "Inter", "Noto Sans", "Roboto", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "MiSans", "Segoe UI Variable", "Segoe UI", "Inter", "Noto Sans", "Roboto", -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 :root[data-theme-base="light"] {

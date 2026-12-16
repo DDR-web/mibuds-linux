@@ -70,7 +70,7 @@ class BluetoothConnection:
         """Set connection status."""
         self._connected = value
     
-    def connect(self, address: str, device_name: str = "", timeout: float = 18,
+    def connect(self, address: str, device_name: str = "", timeout: float = 22,
                 *, session_policy: AuthPolicy | str | None = None) -> ConnectionResult:
         """Resolve each exact service on this peer; keep the legacy 6 Play path.
 
@@ -147,7 +147,7 @@ class BluetoothConnection:
 
             for uuid in SERVICE_UUIDS:
                 self.trace("resolution", service_uuid=uuid, source=source)
-                lookup_timeout = budget(4)
+                lookup_timeout = budget(6)
                 try:
                     channel = self._backend.resolve_rfcomm_channel(address, uuid, lookup_timeout, cancel)
                 except ConnectionCancelled:
@@ -173,11 +173,21 @@ class BluetoothConnection:
                     self.trace("connection", error=f"{type(exc).__name__}: {exc}")
                     log.warning("RFCOMM stage=connection uuid=%s channel=%s source=%s error=%s", uuid, channel, source, exc)
                     continue
-                return self._activate_session(result, session_policy, cancel)
+                try:
+                    return self._activate_session(result, session_policy, cancel)
+                except AuthError as exc:
+                    if last_error is not None and result.service_uuid != SERVICE_UUIDS[0]:
+                        raise exc from last_error
+                    raise
             # Only when SDP could not resolve any service. Never label this FD2D.
             if not resolved and " ".join(device_name.split()).casefold() == "redmi buds 6 play":
                 result = open_channel(None, RFCOMM_PORT, "profile_fallback")
-                return self._activate_session(result, session_policy, cancel)
+                try:
+                    return self._activate_session(result, session_policy, cancel)
+                except AuthError as exc:
+                    if last_error is not None and result.service_uuid != SERVICE_UUIDS[0]:
+                        raise exc from last_error
+                    raise
             budget(SOCKET_TIMEOUT)
             raise ConnectionError("No usable RFCOMM service for selected device") from last_error
 

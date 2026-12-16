@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import threading
 import time
@@ -16,7 +17,12 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
-from PIL import Image
+try:
+    from PIL import Image
+    _IMAGE_ERRORS: tuple[type[BaseException], ...] = (OSError, ValueError, SyntaxError, Image.DecompressionBombError)
+except ImportError:
+    Image = None
+    _IMAGE_ERRORS = (OSError, ValueError, SyntaxError)
 
 
 API_BASE_URL = os.getenv("MIBUDS_API_URL", "https://mibuds-api.cesurpolat.dev").rstrip("/")
@@ -143,6 +149,13 @@ class CatalogClient:
 
     @staticmethod
     def _validate_image(body: bytes) -> None:
+        if Image is None:
+            if len(body) < 24 or body[:8] != b"\x89PNG\r\n\x1a\n" or body[12:16] != b"IHDR":
+                raise ValueError("Invalid device PNG")
+            width, height = struct.unpack(">II", body[16:24])
+            if not (0 < width <= 4096 and 0 < height <= 4096):
+                raise ValueError("Invalid device PNG")
+            return
         with Image.open(io.BytesIO(body)) as image:
             if image.format != "PNG" or not (0 < image.width <= 4096 and 0 < image.height <= 4096):
                 raise ValueError("Invalid device PNG")
@@ -168,7 +181,7 @@ class CatalogClient:
                     raise ValueError("Cached image is too large")
                 self._validate_image(body)
                 return str(target)
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            except _IMAGE_ERRORS:
                 pass
 
             failures, retry_at = self._image_retries.get(url, (0, 0))
@@ -199,7 +212,7 @@ class CatalogClient:
                     delay = max(delay, self._retry_after(exc.headers.get("Retry-After")))
                     self._image_rate_limit_until = self._clock() + delay
                 exc.close()
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            except _IMAGE_ERRORS:
                 delay = min(21600, 60 * 2 ** min(failures, 9))
             finally:
                 try:
@@ -220,7 +233,7 @@ class CatalogClient:
                 return ""
             self._validate_image(body)
             return str(target)
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        except _IMAGE_ERRORS:
             return ""
 
     def remember_device_image(self, name: str, image_path: str) -> None:

@@ -1,45 +1,157 @@
-"""Native Linux ambient soundscape synthesizer and player for Immersive Commute.
+"""Native Windows ambient soundscape synthesizer and player for Immersive Commute.
 
 Generates soothing, seamlessly looping stereo PCM soundscapes (Airplane,
 Public transit, Train) using only Python's standard library and plays them
-directly through PipeWire/PulseAudio/ALSA via GStreamer (with paplay/aplay
-fallback) so audio routes cleanly to the connected earbuds without browser
-autoplay restrictions.
+directly through the Windows Multimedia API (``winmm.dll`` ``waveOut`` with
+``CALLBACK_EVENT``) with zero third-party packages, routing cleanly to the
+active Windows audio output / connected earbuds without browser autoplay limits.
 """
 
 from __future__ import annotations
 
 from array import array
+import ctypes
+from ctypes import wintypes
 import math
 import random
 import shutil
 import subprocess
+import sys
 import threading
 import time
-from typing import Optional
-
-try:
-    import gi
-
-    gi.require_version("Gst", "1.0")
-    from gi.repository import Gst  # type: ignore
-
-    Gst.init(None)
-    _GST_AVAILABLE = bool(
-        Gst.ElementFactory.find("appsrc")
-        and Gst.ElementFactory.find("volume")
-        and Gst.ElementFactory.find("autoaudiosink")
-    )
-except Exception:
-    Gst = None  # type: ignore
-    _GST_AVAILABLE = False
+from typing import Any, Optional
 
 SAMPLE_RATE = 44100
 CHANNELS = 2
 SAMPLE_WIDTH = 2  # 16-bit signed little-endian
 CHUNK_FRAMES = 4410  # 100 ms per chunk
 CHUNK_BYTES = CHUNK_FRAMES * CHANNELS * SAMPLE_WIDTH
+NUM_WINMM_BUFFERS = 4
 VALID_COMMUTE_MODES = ("off", "airplane", "public_transit", "train")
+
+# Windows Multimedia (winmm.dll) constants
+WAVE_MAPPER = 0xFFFFFFFF
+WAVE_FORMAT_PCM = 1
+CALLBACK_EVENT = 0x00050000
+MMSYSERR_NOERROR = 0
+WHDR_DONE = 0x00000001
+WHDR_PREPARED = 0x00000002
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    """Exact 18-byte Win32 WAVEFORMATEX structure (mmreg.h, 1-byte packed)."""
+
+    _pack_ = 1
+    _fields_ = [
+        ("wFormatTag", ctypes.c_uint16),
+        ("nChannels", ctypes.c_uint16),
+        ("nSamplesPerSec", ctypes.c_uint32),
+        ("nAvgBytesPerSec", ctypes.c_uint32),
+        ("nBlockAlign", ctypes.c_uint16),
+        ("wBitsPerSample", ctypes.c_uint16),
+        ("cbSize", ctypes.c_uint16),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    """Win32 WAVEHDR structure (32 bytes on x86, 48 bytes on x64)."""
+
+    _fields_ = [
+        ("lpData", ctypes.c_void_p),
+        ("dwBufferLength", ctypes.c_uint32),
+        ("dwBytesRecorded", ctypes.c_uint32),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", ctypes.c_uint32),
+        ("dwLoops", ctypes.c_uint32),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_size_t),
+    ]
+
+
+def _load_winmm() -> tuple[Any, Any]:
+    """Load winmm.dll and kernel32.dll with explicit 64-bit-safe ctypes prototypes."""
+    if not hasattr(ctypes, "WinDLL"):
+        raise OSError("Windows Multimedia API (winmm.dll) is only available on Windows")
+
+    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    hwavout = wintypes.HANDLE
+    lphwavout = ctypes.POINTER(hwavout)
+    lpwavehdr = ctypes.POINTER(_WAVEHDR)
+
+    winmm.waveOutOpen.argtypes = [
+        lphwavout,
+        wintypes.UINT,
+        ctypes.POINTER(_WAVEFORMATEX),
+        ctypes.c_size_t,  # DWORD_PTR dwCallback (EVENT handle)
+        ctypes.c_size_t,  # DWORD_PTR dwInstance
+        wintypes.DWORD,
+    ]
+    winmm.waveOutOpen.restype = wintypes.UINT
+
+    winmm.waveOutPrepareHeader.argtypes = [hwavout, lpwavehdr, wintypes.UINT]
+    winmm.waveOutPrepareHeader.restype = wintypes.UINT
+
+    winmm.waveOutWrite.argtypes = [hwavout, lpwavehdr, wintypes.UINT]
+    winmm.waveOutWrite.restype = wintypes.UINT
+
+    winmm.waveOutUnprepareHeader.argtypes = [hwavout, lpwavehdr, wintypes.UINT]
+    winmm.waveOutUnprepareHeader.restype = wintypes.UINT
+
+    winmm.waveOutReset.argtypes = [hwavout]
+    winmm.waveOutReset.restype = wintypes.UINT
+
+    winmm.waveOutClose.argtypes = [hwavout]
+    winmm.waveOutClose.restype = wintypes.UINT
+
+    kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    return winmm, kernel32
+
+
+def _scale_pcm_chunk(chunk: bytes, gain: float) -> bytes:
+    """Scale interleaved 16-bit little-endian PCM samples by gain in [0.0, 1.0]."""
+    g = max(0.0, min(1.0, float(gain)))
+    if g >= 0.995:
+        return chunk
+    if g <= 0.001:
+        return bytes(len(chunk))
+    samples = array("h")
+    samples.frombytes(chunk)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    for idx in range(len(samples)):
+        samples[idx] = int(samples[idx] * g)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return samples.tobytes()
+
+
+def _slice_loop(pcm: bytes, offset: int, size: int) -> tuple[bytes, int]:
+    """Read a wrap-around chunk from the seamless PCM loop buffer."""
+    pcm_len = len(pcm)
+    end = offset + size
+    if end <= pcm_len:
+        chunk = pcm[offset:end]
+        next_offset = 0 if end == pcm_len else end
+    else:
+        rem = end - pcm_len
+        chunk = pcm[offset:] + pcm[:rem]
+        next_offset = rem
+    return chunk, next_offset
 
 
 def _synthesize_loop_pcm(mode: str) -> bytes:
@@ -65,7 +177,6 @@ def _synthesize_loop_pcm(mode: str) -> bytes:
     if mode == "airplane":
         # Warm deep cabin rumble + soft high-altitude air vent hiss
         a_deep = 0.032
-        a_mid = 0.09
         a_air = 0.22
         for i in range(gen_frames):
             w_common = rng.uniform(-1.0, 1.0)
@@ -170,11 +281,13 @@ def _synthesize_loop_pcm(mode: str) -> bytes:
         sr = int(max(-32767, min(32767, raw_r[i] * scale)))
         pcm[i * 2] = sl
         pcm[i * 2 + 1] = sr
+    if sys.byteorder == "big":
+        pcm.byteswap()
     return pcm.tobytes()
 
 
 class CommuteAudioPlayer:
-    """Thread-safe Linux desktop ambient sound player (GStreamer primary, paplay/aplay fallback)."""
+    """Thread-safe Windows desktop ambient sound player (native winmm.dll waveOut)."""
 
     def __init__(self, volume: float = 0.65) -> None:
         self._lock = threading.RLock()
@@ -183,8 +296,6 @@ class CommuteAudioPlayer:
         self._cache: dict[str, bytes] = {}
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
-        self._pipeline = None
-        self._vol_elem = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
 
     @property
@@ -202,11 +313,6 @@ class CommuteAudioPlayer:
         clamped = max(0.0, min(1.0, float(volume)))
         with self._lock:
             self._volume = clamped
-            if self._vol_elem is not None:
-                try:
-                    self._vol_elem.set_property("volume", clamped)
-                except Exception:
-                    pass
             return self._volume
 
     def play(self, mode: str) -> None:
@@ -228,35 +334,23 @@ class CommuteAudioPlayer:
             self._mode = mode
             self._stop_event = threading.Event()
             stop_ev = self._stop_event
-            if _GST_AVAILABLE:
-                self._worker = threading.Thread(
-                    target=self._run_gstreamer,
-                    args=(pcm, stop_ev),
-                    daemon=True,
-                )
-            else:
-                self._worker = threading.Thread(
-                    target=self._run_subprocess_fallback,
-                    args=(pcm, stop_ev),
-                    daemon=True,
-                )
+            target = self._run_winmm if sys.platform == "win32" else self._run_posix_fallback
+            self._worker = threading.Thread(
+                target=target,
+                args=(pcm, stop_ev),
+                daemon=True,
+                name=f"commute-audio-{mode}",
+            )
             self._worker.start()
 
     def stop(self) -> None:
-        """Immediately stop any active ambient sound playback and release audio sink."""
+        """Immediately stop any active ambient sound playback and release the audio sink."""
         with self._lock:
             self._mode = "off"
             self._stop_event.set()
-            pipeline, self._pipeline = self._pipeline, None
-            self._vol_elem = None
             proc, self._proc = self._proc, None
             worker, self._worker = self._worker, None
 
-        if pipeline is not None:
-            try:
-                pipeline.set_state(Gst.State.NULL)
-            except Exception:
-                pass
         if proc is not None:
             try:
                 if proc.stdin:
@@ -269,7 +363,7 @@ class CommuteAudioPlayer:
                 except Exception:
                     pass
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=0.6)
+            worker.join(timeout=0.8)
 
     def _get_loop_pcm(self, mode: str) -> bytes:
         with self._lock:
@@ -281,75 +375,128 @@ class CommuteAudioPlayer:
             self._cache[mode] = pcm
         return pcm
 
-    def _run_gstreamer(self, pcm: bytes, stop_ev: threading.Event) -> None:
-        pipeline = None
+    def _run_winmm(self, pcm: bytes, stop_ev: threading.Event) -> None:
+        """Stream looping stereo PCM via Win32 winmm.dll waveOut with CALLBACK_EVENT."""
+        winmm = None
+        kernel32 = None
+        h_event = None
+        h_wave_out = wintypes.HANDLE()
+        opened = False
+        slots: list[tuple[Any, _WAVEHDR]] = []
+
         try:
-            pipeline = Gst.parse_launch(
-                "appsrc name=src is-live=true block=true format=time "
-                f"! audio/x-raw,format=S16LE,channels={CHANNELS},rate={SAMPLE_RATE},layout=interleaved "
-                "! volume name=vol ! autoaudiosink"
+            winmm, kernel32 = _load_winmm()
+            h_event = kernel32.CreateEventW(None, False, False, None)
+            if not h_event:
+                return
+
+            wfx = _WAVEFORMATEX()
+            wfx.wFormatTag = WAVE_FORMAT_PCM
+            wfx.nChannels = CHANNELS
+            wfx.nSamplesPerSec = SAMPLE_RATE
+            wfx.wBitsPerSample = SAMPLE_WIDTH * 8
+            wfx.nBlockAlign = CHANNELS * SAMPLE_WIDTH
+            wfx.nAvgBytesPerSec = SAMPLE_RATE * wfx.nBlockAlign
+            wfx.cbSize = 0
+
+            event_val = h_event.value if hasattr(h_event, "value") else h_event
+            res = winmm.waveOutOpen(
+                ctypes.byref(h_wave_out),
+                WAVE_MAPPER,
+                ctypes.byref(wfx),
+                int(event_val),
+                0,
+                CALLBACK_EVENT,
             )
-            appsrc = pipeline.get_by_name("src")
-            vol_elem = pipeline.get_by_name("vol")
-            appsrc.set_property("max-bytes", CHUNK_BYTES * 4)
-            vol_elem.set_property("volume", 0.0)
+            if res != MMSYSERR_NOERROR:
+                return
+            opened = True
 
-            with self._lock:
-                if stop_ev.is_set():
-                    return
-                self._pipeline = pipeline
-                self._vol_elem = vol_elem
-
-            pipeline.set_state(Gst.State.PLAYING)
-
-            # Gentle 350ms fade-in to target volume
             offset = 0
-            pcm_len = len(pcm)
-            pts = 0
-            chunk_dur_ns = int((CHUNK_FRAMES / SAMPLE_RATE) * 1_000_000_000)
             fade_steps = 4
             step = 0
+            hdr_size = ctypes.sizeof(_WAVEHDR)
 
-            while not stop_ev.is_set():
+            def prepare_and_write(slot_idx: int) -> bool:
+                nonlocal offset, step
+                raw_chunk, offset = _slice_loop(pcm, offset, CHUNK_BYTES)
+                with self._lock:
+                    target_vol = self._volume
                 if step < fade_steps:
                     step += 1
-                    with self._lock:
-                        target_vol = self._volume
-                    vol_elem.set_property("volume", target_vol * (step / fade_steps))
-
-                end = offset + CHUNK_BYTES
-                if end <= pcm_len:
-                    chunk = pcm[offset:end]
-                    offset = 0 if end == pcm_len else end
+                    gain = target_vol * (step / fade_steps)
                 else:
-                    rem = end - pcm_len
-                    chunk = pcm[offset:] + pcm[:rem]
-                    offset = rem
+                    gain = target_vol
+                scaled = _scale_pcm_chunk(raw_chunk, gain)
 
-                buf = Gst.Buffer.new_allocate(None, len(chunk), None)
-                buf.fill(0, chunk)
-                buf.pts = pts
-                buf.duration = chunk_dur_ns
-                pts += chunk_dur_ns
+                buf = ctypes.create_string_buffer(scaled, len(scaled))
+                hdr = _WAVEHDR()
+                hdr.lpData = ctypes.addressof(buf)
+                hdr.dwBufferLength = len(scaled)
+                hdr.dwBytesRecorded = 0
+                hdr.dwUser = slot_idx
+                hdr.dwFlags = 0
+                hdr.dwLoops = 0
+                hdr.lpNext = None
+                hdr.reserved = 0
 
-                ret = appsrc.emit("push-buffer", buf)
-                if ret != Gst.FlowReturn.OK:
+                if winmm.waveOutPrepareHeader(h_wave_out, ctypes.byref(hdr), hdr_size) != MMSYSERR_NOERROR:
+                    return False
+                if winmm.waveOutWrite(h_wave_out, ctypes.byref(hdr), hdr_size) != MMSYSERR_NOERROR:
+                    winmm.waveOutUnprepareHeader(h_wave_out, ctypes.byref(hdr), hdr_size)
+                    return False
+
+                if slot_idx < len(slots):
+                    slots[slot_idx] = (buf, hdr)
+                else:
+                    slots.append((buf, hdr))
+                return True
+
+            # Prime ring buffer for gapless playback
+            for idx in range(NUM_WINMM_BUFFERS):
+                if stop_ev.is_set() or not prepare_and_write(idx):
+                    return
+
+            # Refill completed buffers as Windows signals CALLBACK_EVENT
+            while not stop_ev.is_set():
+                kernel32.WaitForSingleObject(h_event, 50)
+                if stop_ev.is_set():
                     break
+                for idx in range(len(slots)):
+                    if stop_ev.is_set():
+                        break
+                    _buf, hdr = slots[idx]
+                    if hdr.dwFlags & WHDR_DONE:
+                        winmm.waveOutUnprepareHeader(h_wave_out, ctypes.byref(hdr), hdr_size)
+                        if not prepare_and_write(idx):
+                            return
         except Exception:
-            if not stop_ev.is_set():
-                self._run_subprocess_fallback(pcm, stop_ev)
+            pass
         finally:
-            if pipeline is not None:
+            if opened and winmm is not None:
                 try:
-                    pipeline.set_state(Gst.State.NULL)
+                    winmm.waveOutReset(h_wave_out)
                 except Exception:
                     pass
-            with self._lock:
-                if self._pipeline is pipeline:
-                    self._pipeline = None
-                    self._vol_elem = None
+                hdr_size = ctypes.sizeof(_WAVEHDR)
+                for _buf, hdr in slots:
+                    try:
+                        if hdr.dwFlags & WHDR_PREPARED:
+                            winmm.waveOutUnprepareHeader(h_wave_out, ctypes.byref(hdr), hdr_size)
+                    except Exception:
+                        pass
+                try:
+                    winmm.waveOutClose(h_wave_out)
+                except Exception:
+                    pass
+            if h_event and kernel32 is not None:
+                try:
+                    kernel32.CloseHandle(h_event)
+                except Exception:
+                    pass
 
-    def _run_subprocess_fallback(self, pcm: bytes, stop_ev: threading.Event) -> None:
+    def _run_posix_fallback(self, pcm: bytes, stop_ev: threading.Event) -> None:
+        """Optional fallback when running tests or dev sessions on Linux."""
         cmd: Optional[list[str]] = None
         if shutil.which("paplay"):
             cmd = [
@@ -358,7 +505,7 @@ class CommuteAudioPlayer:
                 f"--rate={SAMPLE_RATE}",
                 f"--channels={CHANNELS}",
                 "--format=s16le",
-                "--client-name=MiBuds Linux",
+                "--client-name=MiBuds Windows",
                 "--stream-name=Immersive commute",
                 "-",
             ]
@@ -394,27 +541,11 @@ class CommuteAudioPlayer:
                 self._proc = proc
 
             offset = 0
-            pcm_len = len(pcm)
             while not stop_ev.is_set() and proc.poll() is None and proc.stdin is not None:
-                end = offset + CHUNK_BYTES
-                if end <= pcm_len:
-                    chunk = pcm[offset:end]
-                    offset = 0 if end == pcm_len else end
-                else:
-                    rem = end - pcm_len
-                    chunk = pcm[offset:] + pcm[:rem]
-                    offset = rem
-
+                chunk, offset = _slice_loop(pcm, offset, CHUNK_BYTES)
                 with self._lock:
                     vol = self._volume
-                if vol < 0.99:
-                    samples = array("h")
-                    samples.frombytes(chunk)
-                    for idx in range(len(samples)):
-                        samples[idx] = int(samples[idx] * vol)
-                    chunk = samples.tobytes()
-
-                proc.stdin.write(chunk)
+                proc.stdin.write(_scale_pcm_chunk(chunk, vol))
                 proc.stdin.flush()
                 time.sleep(0.02)
         except Exception:

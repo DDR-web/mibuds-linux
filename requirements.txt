@@ -1,0 +1,3 @@
+# Native Windows Edge WebView2 desktop window
+# (Optional: if unavailable, mibuds_app.py falls back to Microsoft Edge --app mode)
+pywebview>=5.0

@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>MiBuds Linux</title>
+  <title>MiBuds Windows</title>
+  <link rel="icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,8 +14,8 @@
       <div class="topbar-inner">
         <div class="topbar-brand">
           <div class="brand-title-row">
-            <h1 id="device-title" class="device-title">MiBuds Linux</h1>
-            <span id="live-pill" class="live-pill" title="BlueZ RFCOMM connection status">
+            <h1 id="device-title" class="device-title">MiBuds Windows</h1>
+            <span id="live-pill" class="live-pill" title="Windows Bluetooth RFCOMM connection status">
               <span class="live-dot"></span>
               <span id="live-pill-text">Disconnected</span>
             </span>
@@ -48,7 +49,7 @@
               <path d="m19.07 4.93-1.41 1.41"></path>
             </svg>
           </button>
-          <button id="btn-add-device" class="header-circle-btn" type="button" title="Scan &amp; Connect BlueZ RFCOMM" aria-label="Connect Bluetooth">
+          <button id="btn-add-device" class="header-circle-btn" type="button" title="Scan &amp; Connect Windows Bluetooth RFCOMM" aria-label="Connect Bluetooth">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <line x1="12" y1="5" x2="12" y2="19"></line>
               <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -197,7 +198,7 @@
               <div class="connect-banner-copy">
                 <div class="row-title">Connect your Xiaomi or Redmi earbuds</div>
                 <div class="row-subtitle">
-                  Open the charging case (or hold the case button for pairing mode if new) and click <strong>Scan &amp; Connect</strong> — MiBuds Linux pairs and connects directly via BlueZ.
+                  Open the charging case (or hold the case button for pairing mode if new) and click <strong>Scan &amp; Connect</strong> — MiBuds Windows pairs and connects directly via Windows Bluetooth.
                 </div>
                 <div id="banner-status-note" class="bt-status-banner hidden"></div>
                 <div id="banner-error-note" class="bt-error-banner hidden"></div>
@@ -258,7 +259,7 @@
                 <span class="blue-icon-circle" data-menu-icon="bluetooth"></span>
                 <span class="menu-row-text">
                   <span class="row-title">Bluetooth &amp; RCSP</span>
-                  <span id="overview-bt-summary" class="row-subtitle-compact">BlueZ RFCOMM session &amp; packet monitor</span>
+                  <span id="overview-bt-summary" class="row-subtitle-compact">Windows RFCOMM session &amp; packet monitor</span>
                 </span>
                 <span class="row-chevron" aria-hidden="true"></span>
               </button>
@@ -610,7 +611,7 @@
               <img id="fw-hero-img" class="fw-hero" src="/assets/xiaomi_8_pro/hero_black.png" alt="Firmware" />
               <div id="fw-version-big" class="fw-version-big">—</div>
               <div id="fw-status-text" class="fw-status-text">
-                Connect your earphones to read their installed firmware version. For safety, OTA firmware flashing is intentionally disabled on Linux — use the official Xiaomi Earbuds mobile app to update firmware.
+                Connect your earphones to read their installed firmware version. For safety, OTA firmware flashing is intentionally disabled on Windows — use the official Xiaomi Earbuds mobile app to update firmware.
               </div>
               <button id="btn-check-fw" class="mi-primary-full-btn" type="button">Refresh firmware version</button>
             </section>
@@ -710,8 +711,8 @@
           </header>
           <div class="pane-scroll card-list-scroll">
             <section class="card faq-card">
-              <div class="faq-q">How do I connect or pair my earbuds on Linux?</div>
-              <div class="faq-a">Open the charging case and click <strong>Scan &amp; Connect</strong> (or <strong>Scan Nearby</strong> in the Bluetooth tab). If your earbuds are already paired with your PC, MiBuds Linux connects them via BlueZ automatically. If they are not paired yet, hold the case button until the LED blinks white and MiBuds Linux will discover, pair, trust, and connect them directly.</div>
+              <div class="faq-q">How do I connect or pair my earbuds on Windows (Windows 10 / 11)?</div>
+              <div class="faq-a">Open the charging case and click <strong>Scan &amp; Connect</strong> (or <strong>Scan Nearby</strong> in the Bluetooth tab). If your earbuds are already paired with your PC, MiBuds Windows connects them via Windows Bluetooth automatically. If they are not paired yet, hold the case button until the LED blinks white and MiBuds Windows will discover, pair, enable audio services, and connect them directly. If pairing keys are out of sync (e.g. dual-boot Windows/Linux), click <strong>Re-pair</strong> in the Bluetooth tab.</div>
             </section>
             <section class="card faq-card">
               <div class="faq-q">Why does the app say "Connection refused" while earbuds are connected to my PC?</div>
@@ -730,12 +731,12 @@
               <div class="faq-a">Single-tap gestures on capacitive stems can trigger when adjusting the earbuds. Set "Tap once" to None in Gestures to avoid accidental pauses.</div>
             </section>
             <section class="card faq-card">
-              <div class="faq-q">How does Immersive commute work on Linux?</div>
-              <div class="faq-a">It sends the hardware Immersive Commute command alongside Active Noise Cancellation and plays gentle ambient soundscapes (Airplane, Public transit, Train) through your desktop audio output.</div>
+              <div class="faq-q">How does Immersive commute work on Windows?</div>
+              <div class="faq-a">It sends the hardware Immersive Commute command alongside Active Noise Cancellation and plays gentle ambient soundscapes (Airplane, Public transit, Train) through your Windows audio output.</div>
             </section>
             <section class="card faq-card">
-              <div class="faq-q">Can I update earbud firmware from Linux?</div>
-              <div class="faq-a">No. OTA firmware flashing is intentionally disabled on Linux to avoid bricking risk. Use the official Xiaomi Earbuds app on Android or iOS for firmware upgrades.</div>
+              <div class="faq-q">Can I update earbud firmware from Windows?</div>
+              <div class="faq-a">No. OTA firmware flashing is intentionally disabled on Windows to avoid bricking risk. Use the official Xiaomi Earbuds app on Android or iOS for firmware upgrades.</div>
             </section>
           </div>
         </section>
@@ -750,15 +751,15 @@
           </header>
           <div class="pane-scroll card-list-scroll">
             <section class="card menu-group-card">
-              <div class="info-row"><span>Application</span><span class="info-val">MiBuds Linux</span></div>
-              <div class="info-row"><span>Version</span><span class="info-val">0.1.0-beta.1</span></div>
-              <div class="info-row"><span>Bluetooth stack</span><span class="info-val">BlueZ RFCOMM · MMA RCSP · SAFER+</span></div>
+              <div class="info-row"><span>Application</span><span class="info-val">MiBuds Windows</span></div>
+              <div class="info-row"><span>Version</span><span class="info-val">0.2.0-beta.1</span></div>
+              <div class="info-row"><span>Bluetooth stack</span><span class="info-val">Windows Bluetooth RFCOMM · MMA RCSP · SAFER+</span></div>
               <div class="info-row"><span>Protocol base</span><span class="info-val">MiBudsClient · BudsLink · XiaomiTWS</span></div>
               <div class="info-row"><span>License</span><span class="info-val">GNU GPL-3.0 Open Source</span></div>
             </section>
             <section class="card faq-card">
               <div class="faq-q">Independent Community Project</div>
-              <div class="faq-a">MiBuds Linux is a free, unofficial open-source community client and is not affiliated with, endorsed by, or sponsored by Xiaomi Inc. or Dolby Laboratories. All Bluetooth communication runs locally over BlueZ with zero cloud telemetry.</div>
+              <div class="faq-a">MiBuds Windows is a free, unofficial open-source community client and is not affiliated with, endorsed by, or sponsored by Xiaomi Inc. or Dolby Laboratories. All Bluetooth communication runs locally over Windows Bluetooth with zero cloud telemetry.</div>
             </section>
           </div>
         </section>
@@ -769,7 +770,7 @@
             <button class="back-btn" data-back type="button" aria-label="Back"></button>
             <div class="sub-header-copy">
               <h2 class="sub-large-title">Manage your earphones</h2>
-              <p class="sub-subtitle">BlueZ RFCOMM session &amp; RCSP packet monitor</p>
+              <p class="sub-subtitle">Windows Bluetooth RFCOMM session &amp; RCSP packet monitor</p>
             </div>
           </header>
           <div class="pane-scroll card-list-scroll">

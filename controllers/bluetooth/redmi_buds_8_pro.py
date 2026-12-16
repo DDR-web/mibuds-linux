@@ -6,14 +6,20 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
-import pty
 import re
-import selectors
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
+
+if sys.platform != "win32":
+    import pty
+    import selectors
+else:
+    pty = None  # type: ignore[assignment]
+    selectors = None  # type: ignore[assignment]
 
 from controllers.audio import CommuteAudioPlayer
 from .auth_session import AuthError, AuthPolicy
@@ -26,12 +32,13 @@ from .equalizer import build_profile
 from .gestures import build_gesture_assignment
 from .noise import build_noise_level, build_noise_mode
 from .rcsp import RcspPacket, RcspStreamParser, build_identity_request, decode_version
+from . import windows_discovery
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Protocol Constants (Xiaomi MMA / RCSP over MIUI SPP)
 # ─────────────────────────────────────────────────────────────────────────────
-APP_DEFAULT_NAME = "MiBuds Linux"
+APP_DEFAULT_NAME = "MiBuds Windows" if sys.platform == "win32" else "MiBuds Linux"
 
 UUID_MIUI_SPP = "0000fd2d-0000-1000-8000-00805f9b34fb"
 UUID_XIAOAI_SPP = "00001101-0000-1000-8000-008584d01810"
@@ -429,6 +436,10 @@ def default_device_state() -> dict[str, Any]:
 
 
 def _default_prefs_path() -> Path:
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        cfg_root = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return cfg_root / "MiBuds Windows" / "preferences.json"
     cfg_root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     return cfg_root / "mibuds-linux" / "preferences.json"
 
@@ -709,6 +720,10 @@ class RedmiBuds8ProService:
             return True
         lowered = name.casefold()
         return any(tok in lowered for tok in XIAOMI_NAME_TOKENS)
+
+    @classmethod
+    def _is_supported_device_name(cls, name: str) -> bool:
+        return cls._is_supported_name(name)
 
     def _set_bt_status(self, message: str, *, busy: Optional[bool] = None) -> None:
         with self._lock:
@@ -999,14 +1014,58 @@ class RedmiBuds8ProService:
                     found[parts[1].upper()] = parts[2].strip()
         return found
 
+    def _scan_windows_devices(
+        self,
+        *,
+        allow_pnp_fallback: bool = True,
+        active_discovery: bool = False,
+        discovery_seconds: int = 6,
+        stop_on_supported: bool = False,
+    ) -> list[dict[str, Any]]:
+        stop_pred = (
+            (lambda peer: self._is_supported_name(peer.name))
+            if (active_discovery and stop_on_supported)
+            else None
+        )
+        peers = windows_discovery.list_all_devices(
+            allow_pnp_fallback=allow_pnp_fallback,
+            active_discovery=active_discovery,
+            discovery_seconds=discovery_seconds,
+            stop_predicate=stop_pred,
+        )
+        devices: list[dict[str, Any]] = []
+        for peer in peers:
+            is_connected = bool(peer.connected)
+            is_paired = bool(peer.paired)
+            if not is_paired and not is_connected and MAC_NAME_RE.match(peer.name.strip()):
+                continue
+            devices.append({
+                "address": peer.address,
+                "name": peer.name,
+                "paired": is_paired,
+                "connected": is_connected,
+                "supported": self._is_supported_name(peer.name),
+                "classic": True,
+            })
+        devices.sort(
+            key=lambda d: (
+                not d["supported"],
+                not d["connected"],
+                not d["paired"],
+                d["name"].casefold(),
+            )
+        )
+        return devices
+
     def scan_bluetooth_devices(
         self,
         *,
+        allow_pnp_fallback: bool = True,
         active_discovery: bool = False,
         discovery_seconds: int = 5,
         stop_on_supported: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query BlueZ paired, connected, and optionally nearby unpaired devices."""
+        """Query paired, connected, and optionally nearby unpaired Bluetooth devices."""
         with self._lock:
             self._state["bluetooth"]["scanning"] = True
             if active_discovery:
@@ -1018,60 +1077,67 @@ class RedmiBuds8ProService:
                 )
         devices: list[dict[str, Any]] = []
         try:
-            if active_discovery:
-                self._run_bluez_discovery(
-                    discovery_seconds,
+            if sys.platform == "win32":
+                devices = self._scan_windows_devices(
+                    allow_pnp_fallback=allow_pnp_fallback,
+                    active_discovery=active_discovery,
+                    discovery_seconds=discovery_seconds,
                     stop_on_supported=stop_on_supported,
                 )
+            else:
+                if active_discovery:
+                    self._run_bluez_discovery(
+                        discovery_seconds,
+                        stop_on_supported=stop_on_supported,
+                    )
 
-            connected_macs = self._list_connected_bluez_macs()
+                connected_macs = self._list_connected_bluez_macs()
 
-            paired_macs: Optional[set[str]] = None
-            rc_pair, out_pair = self._run_bluetoothctl(["devices", "Paired"], timeout=3.0)
-            if rc_pair == 0:
-                paired_macs = set(self._parse_bluetoothctl_device_lines(out_pair).keys())
+                paired_macs: Optional[set[str]] = None
+                rc_pair, out_pair = self._run_bluetoothctl(["devices", "Paired"], timeout=3.0)
+                if rc_pair == 0:
+                    paired_macs = set(self._parse_bluetoothctl_device_lines(out_pair).keys())
 
-            rc_all, out_all = self._run_bluetoothctl(["devices"], timeout=4.0)
-            all_devs = self._parse_bluetoothctl_device_lines(out_all) if rc_all == 0 else {}
+                rc_all, out_all = self._run_bluetoothctl(["devices"], timeout=4.0)
+                all_devs = self._parse_bluetoothctl_device_lines(out_all) if rc_all == 0 else {}
 
-            for mac_upper, name in all_devs.items():
-                if connected_macs is not None:
-                    is_connected = mac_upper in connected_macs
-                else:
-                    is_connected = BluetoothDiscovery.connection_state(mac_upper).get("state") == "connected"
+                for mac_upper, name in all_devs.items():
+                    if connected_macs is not None:
+                        is_connected = mac_upper in connected_macs
+                    else:
+                        is_connected = BluetoothDiscovery.connection_state(mac_upper).get("state") == "connected"
 
-                if paired_macs is not None:
-                    is_paired = mac_upper in paired_macs
-                else:
-                    is_paired = is_connected or self._query_bluez_device_flags(mac_upper)["paired"]
+                    if paired_macs is not None:
+                        is_paired = mac_upper in paired_macs
+                    else:
+                        is_paired = is_connected or self._query_bluez_device_flags(mac_upper)["paired"]
 
-                # Hide unnamed raw-MAC BLE beacons unless already paired/connected
-                if not is_paired and not is_connected and MAC_NAME_RE.match(name.strip()):
-                    continue
+                    if not is_paired and not is_connected and MAC_NAME_RE.match(name.strip()):
+                        continue
 
-                is_supported = self._is_supported_name(name)
-                is_classic = is_paired or is_connected
-                if is_supported and not is_classic:
-                    is_classic = self._query_bluez_device_flags(mac_upper)["classic"]
+                    is_supported = self._is_supported_name(name)
+                    is_classic = is_paired or is_connected
+                    if is_supported and not is_classic:
+                        is_classic = self._query_bluez_device_flags(mac_upper)["classic"]
 
-                devices.append({
-                    "address": mac_upper,
-                    "name": name,
-                    "paired": is_paired,
-                    "connected": is_connected,
-                    "supported": is_supported,
-                    "classic": is_classic,
-                })
+                    devices.append({
+                        "address": mac_upper,
+                        "name": name,
+                        "paired": is_paired,
+                        "connected": is_connected,
+                        "supported": is_supported,
+                        "classic": is_classic,
+                    })
 
-            devices.sort(
-                key=lambda d: (
-                    not d["supported"],
-                    not d["connected"],
-                    not d["paired"],
-                    not d["classic"],
-                    d["name"].casefold(),
+                devices.sort(
+                    key=lambda d: (
+                        not d["supported"],
+                        not d["connected"],
+                        not d["paired"],
+                        not d["classic"],
+                        d["name"].casefold(),
+                    )
                 )
-            )
         except FileNotFoundError:
             with self._lock:
                 self._state["bluetooth"]["last_error"] = "BlueZ CLI 'bluetoothctl' not found. Install the bluez package."
@@ -1234,6 +1300,103 @@ class RedmiBuds8ProService:
 
         return fresh_link
 
+    def _poll_windows_connected(
+        self,
+        address: str,
+        *,
+        max_checks: int = 10,
+        interval: float = 0.25,
+    ) -> Optional[windows_discovery.WindowsBluetoothPeer]:
+        """Poll Windows BluetoothGetDeviceInfo until connected or max_checks expires."""
+        info = windows_discovery.get_device_info(address)
+        for _ in range(max(0, max_checks - 1)):
+            if info is not None and info.connected:
+                break
+            time.sleep(interval)
+            info = windows_discovery.get_device_info(address)
+        return info
+
+    def _ensure_windows_paired_and_connected(
+        self,
+        address: str,
+        device_name: str = "",
+        *,
+        force_repair: bool = False,
+    ) -> bool:
+        """Ensure earbuds are paired and connected via Windows Bluetooth APIs."""
+        fresh_link = False
+        target_upper = address.strip().upper()
+
+        if force_repair:
+            self._set_bt_status("Removing previous Windows Bluetooth pairing...", busy=True)
+            try:
+                windows_discovery.remove_bluetooth_device(address)
+            except Exception:
+                pass
+            time.sleep(0.3)
+            self._set_bt_status("Scanning for earbuds in pairing mode...", busy=True)
+            try:
+                windows_discovery.discover_nearby_devices(
+                    discovery_seconds=6,
+                    stop_predicate=lambda p: p.address.upper() == target_upper,
+                )
+            except Exception:
+                pass
+            fresh_link = True
+
+        info = windows_discovery.get_device_info(address)
+
+        if info is None or not info.paired:
+            if info is None and not force_repair:
+                self._set_bt_status("Scanning for earbuds in pairing mode...", busy=True)
+                try:
+                    windows_discovery.discover_nearby_devices(
+                        discovery_seconds=5,
+                        stop_predicate=lambda p: p.address.upper() == target_upper,
+                    )
+                except Exception:
+                    pass
+
+            self._set_bt_status("Pairing earbuds via Windows Bluetooth...", busy=True)
+            try:
+                windows_discovery.pair_bluetooth_device(address, enable_services=True)
+            except Exception as exc:
+                base = (
+                    "Could not pair earbuds via Windows Bluetooth. Put your earbuds in pairing mode "
+                    "(open the case and hold the pairing button until the LED blinks white) and try again."
+                )
+                detail = str(exc).strip()
+                raise RuntimeError(f"{base} ({detail})" if detail else base) from exc
+
+            fresh_link = True
+            info = self._poll_windows_connected(address, max_checks=6, interval=0.25)
+
+        if info is None or not info.connected:
+            self._set_bt_status("Connecting earbuds via Windows Bluetooth...", busy=True)
+            reconnected = False
+            try:
+                reconnected = windows_discovery.connect_bluetooth_audio(address, device_name)
+            except Exception:
+                reconnected = False
+            if not reconnected:
+                try:
+                    windows_discovery.enable_bluetooth_audio_services(address)
+                except Exception:
+                    pass
+            info = self._poll_windows_connected(
+                address,
+                max_checks=10 if reconnected else 4,
+                interval=0.25,
+            )
+            if info is not None and info.connected:
+                fresh_link = True
+
+        if fresh_link:
+            self._set_bt_status("Waiting for earbud services (SDP)...", busy=True)
+            time.sleep(0.6)
+
+        return fresh_link
+
     def connect_bluetooth(
         self,
         address: Optional[str] = None,
@@ -1311,10 +1474,17 @@ class RedmiBuds8ProService:
             fresh_bluez_link = False
             if not auto and allow_bluez_connect:
                 try:
-                    fresh_bluez_link = self._ensure_bluez_paired_and_connected(
-                        target_addr,
-                        force_repair=force_repair,
-                    )
+                    if sys.platform == "win32":
+                        fresh_bluez_link = self._ensure_windows_paired_and_connected(
+                            target_addr,
+                            target_name or APP_DEFAULT_NAME,
+                            force_repair=force_repair,
+                        )
+                    else:
+                        fresh_bluez_link = self._ensure_bluez_paired_and_connected(
+                            target_addr,
+                            force_repair=force_repair,
+                        )
                 except Exception as exc:
                     with self._lock:
                         self._state["device"]["mode"] = "disconnected"
@@ -1396,20 +1566,59 @@ class RedmiBuds8ProService:
     @staticmethod
     def _format_connect_error(exc: Exception) -> str:
         cause = exc.__cause__ or exc.__context__
+        winerror = getattr(cause, "winerror", None) or getattr(exc, "winerror", None)
         combined = f"{type(exc).__name__}: {exc}"
         if cause is not None:
             combined += f" ({type(cause).__name__}: {cause})"
         lowered = combined.casefold()
-        if isinstance(cause, ConnectionRefusedError) or "connection refused" in lowered or "errno 111" in lowered:
+        is_win = sys.platform == "win32"
+        os_bt_settings = "Windows Bluetooth settings" if is_win else "Linux Bluetooth settings"
+
+        if "af_bluetooth" in lowered or "btproto_rfcomm" in lowered:
             return (
-                "Earbuds refused the RFCOMM control channel (Connection refused). "
+                "This Python build does not support Bluetooth RFCOMM sockets (socket.AF_BLUETOOTH). "
+                "Install official CPython 3.10+ for Windows from python.org."
+            )
+        if (
+            isinstance(cause, ConnectionRefusedError)
+            or winerror == 10061
+            or "connection refused" in lowered
+            or "errno 111" in lowered
+            or "10061" in lowered
+        ):
+            code_hint = "WSAECONNREFUSED / Connection refused" if (is_win or winerror == 10061) else "Connection refused"
+            return (
+                f"Earbuds refused the RFCOMM control channel ({code_hint}). "
                 "If Dual-device connection is active, your phone or another app is likely holding the MIUI SPP channel — "
                 "close Xiaomi Earbuds on your phone (or briefly disconnect the phone / reconnect earbuds on PC) and retry."
             )
-        if isinstance(exc, TimeoutError) or isinstance(cause, TimeoutError) or "timed out" in lowered:
+        if (
+            isinstance(exc, TimeoutError)
+            or isinstance(cause, TimeoutError)
+            or winerror == 10060
+            or "timed out" in lowered
+            or "10060" in lowered
+        ):
             return (
                 "Connection timed out while contacting the earbuds. "
-                "Ensure at least one earbud is awake (out of the closed case) and connected in Linux Bluetooth settings."
+                f"Ensure at least one earbud is awake (out of the closed case) and connected in {os_bt_settings}."
+            )
+        if (
+            winerror in (10064, 10051, 10065)
+            or "10064" in lowered
+            or "host is down" in lowered
+            or "10051" in lowered
+            or "unreachable" in lowered
+        ):
+            return (
+                "Earbuds are currently unreachable over Bluetooth. "
+                f"Open the charging case or wear an earbud, make sure it is connected in {os_bt_settings} "
+                "(or close Xiaomi Earbuds on your phone if Dual-device is active, or click Re-pair if the link key went stale), and try again."
+            )
+        if winerror == 10013 or "10013" in lowered or "access is denied" in lowered or "permission denied" in lowered:
+            return (
+                "Bluetooth RFCOMM socket access was denied. "
+                "Check that Bluetooth is enabled and no other app is exclusively locking the earbuds."
             )
         if cause is not None:
             return f"{exc} ({cause})"
@@ -1730,6 +1939,17 @@ class RedmiBuds8ProService:
             is_live = self._is_live()
             neither_in_ear = self._neither_bud_in_ear()
 
+            if anc_level is not None:
+                lvl = int(anc_level)
+                if lvl not in ANC_LEVELS:
+                    raise ValueError("ANC level must be between 0 and 19")
+                noise["anc_level"] = lvl
+            if transparency_level is not None:
+                lvl = int(transparency_level)
+                if lvl not in TRANSPARENCY_LEVELS:
+                    raise ValueError("Transparency level must be 0, 1, or 2")
+                noise["transparency_level"] = lvl
+
             if mode is not None:
                 if mode not in NOISE_MODES:
                     raise ValueError(f"Unsupported noise mode: {mode}")
@@ -1776,30 +1996,22 @@ class RedmiBuds8ProService:
                 self._record_tx(f"Smart ANC -> {'ON' if noise['smart_anc'] else 'OFF'}", frame)
                 self._readback_config(CONFIG_ADAPTIVE_ANC, "SmartANC (0x0025)")
 
-            if anc_level is not None:
-                lvl = int(anc_level)
-                if lvl not in ANC_LEVELS:
-                    raise ValueError("ANC level must be between 0 and 19")
-                noise["anc_level"] = lvl
+            if anc_level is not None and mode != "anc":
                 noise["mode"] = "anc"
-                frame = build_noise_level(self._next_counter(), NOISE_MODES["anc"], lvl, ANC_LEVELS)
-                self._record_tx(f"ANC strength -> {lvl}/19", frame)
+                frame = build_noise_level(self._next_counter(), NOISE_MODES["anc"], noise["anc_level"], ANC_LEVELS)
+                self._record_tx(f"ANC strength -> {noise['anc_level']}/19", frame)
                 if is_live and neither_in_ear:
                     self._state["bluetooth"]["warning"] = ANC_WEAR_WARNING
 
-            if transparency_level is not None:
-                lvl = int(transparency_level)
-                if lvl not in TRANSPARENCY_LEVELS:
-                    raise ValueError("Transparency level must be 0, 1, or 2")
-                noise["transparency_level"] = lvl
+            if transparency_level is not None and mode != "transparency":
                 noise["mode"] = "transparency"
                 frame = build_noise_level(
                     self._next_counter(),
                     NOISE_MODES["transparency"],
-                    lvl,
+                    noise["transparency_level"],
                     TRANSPARENCY_LEVELS,
                 )
-                self._record_tx(f"Transparency -> {TRANSPARENCY_MODES[lvl]}", frame)
+                self._record_tx(f"Transparency -> {TRANSPARENCY_MODES[noise['transparency_level']]}", frame)
                 if is_live and neither_in_ear:
                     self._state["bluetooth"]["warning"] = ANC_WEAR_WARNING
 

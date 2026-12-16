@@ -92,9 +92,9 @@ Running `./run_mibuds.sh` automatically registers the desktop launcher (`~/.loca
 
 ## How to Use
 
-1. **Pair & connect in Linux Bluetooth settings first.** Pairing and A2DP/HFP audio routing are handled by your system Bluetooth stack (BlueZ / PipeWire).
-2. **Open MiBuds Linux.** The app watches BlueZ in the background, dynamically resolves the earbuds' MIUI SPP RFCOMM channel via SDP (UUID `0000fd2d-0000-1000-8000-00805f9b34fb`), completes mutual **SAFER+** authentication, and syncs live state automatically.
-3. **Diagnostics:** Open **Bluetooth & RCSP** (or **Manage your earphones**) to scan paired devices, connect/disconnect manually, or inspect live RCSP TX/RX hex frames.
+1. **Open your earbuds case** (or hold the case pairing button until the LED blinks white if pairing for the first time) and click **Scan & Connect** in MiBuds Linux.
+2. **Direct BlueZ Pair & Connect:** MiBuds Linux can discover nearby Xiaomi/Redmi earbuds in pairing mode, pair/trust/connect them via BlueZ automatically, resolve the MIUI SPP RFCOMM channel (`0000fd2d-0000-1000-8000-00805f9b34fb`), complete mutual **SAFER+** authentication, and sync live telemetry in one click.
+3. **Auto-reconnect & Diagnostics:** If your earbuds are already connected to Linux when you launch MiBuds Linux, it binds automatically in the background. Open **Bluetooth & RCSP** to run **Scan Nearby**, pair/connect individual devices, or inspect live RCSP TX/RX hex frames.
 
 ---
 

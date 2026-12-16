@@ -308,10 +308,11 @@
 
     const livePill = $("#live-pill");
     const liveText = $("#live-pill-text");
+    const isBusy = Boolean(bluetooth.busy || bluetooth.scanning);
     livePill.classList.toggle("pill-live", isLive);
     liveText.textContent = isLive
       ? `Connected · ch.${device.rfcomm_channel || "?"}${device.authenticated ? " · SAFER+" : ""}`
-      : (bluetooth.scanning ? "Scanning..." : "Disconnected");
+      : (bluetooth.status_message ? "Connecting..." : (bluetooth.scanning ? "Scanning..." : "Disconnected"));
 
     const color = device.color || "black";
     $("#hero-earbuds-img").src = `/assets/xiaomi_8_pro/hero_${color}.png`;
@@ -332,7 +333,7 @@
           : (anyInEar ? " · In ear" : " · Out of ear");
       $("#connection-status-text").textContent = `Connected${wearSuffix}`;
     } else {
-      $("#connection-status-text").textContent = bluetooth.scanning ? "Scanning BlueZ..." : "Disconnected";
+      $("#connection-status-text").textContent = bluetooth.status_message || (bluetooth.scanning ? "Scanning BlueZ..." : "Disconnected");
     }
 
     // Disconnected onboarding banner
@@ -493,14 +494,36 @@
     $("#toggle-show-case").setAttribute("aria-checked", String(Boolean(battery.show_case)));
 
     // Manage / BlueZ diagnostics
-    $("#bt-mode-badge").textContent = isLive ? "BlueZ RFCOMM Live" : "Disconnected";
+    $("#bt-mode-badge").textContent = isLive ? "BlueZ RFCOMM Live" : (isBusy ? "Working..." : "Disconnected");
     $("#bt-mac-val").textContent = device.mac_address || "—";
     $("#bt-chan-val").textContent = device.rfcomm_channel ? `Channel ${device.rfcomm_channel}` : "—";
     $("#bt-auth-val").textContent = isLive
       ? (device.authenticated ? "SAFER+ Verified" : "Unauthenticated")
       : "Standby";
     $("#btn-bt-disconnect").classList.toggle("hidden", !isLive);
-    $("#btn-bt-connect").textContent = isLive ? "Reconnect" : "Connect";
+    $("#btn-bt-connect").textContent = isLive ? "Reconnect" : "Scan & Connect";
+    $("#btn-bt-scan").disabled = isBusy;
+    $("#btn-bt-connect").disabled = isBusy;
+    $("#btn-banner-connect").disabled = isBusy;
+    $("#btn-banner-connect").textContent = isBusy ? "Working..." : "Scan & Connect";
+
+    const statusBanner = $("#bt-status-banner");
+    const homeStatusBanner = $("#banner-status-note");
+    if (bluetooth.status_message) {
+      statusBanner.textContent = bluetooth.status_message;
+      statusBanner.classList.remove("hidden");
+      if (homeStatusBanner) {
+        homeStatusBanner.textContent = bluetooth.status_message;
+        homeStatusBanner.classList.remove("hidden");
+      }
+    } else {
+      statusBanner.textContent = "";
+      statusBanner.classList.add("hidden");
+      if (homeStatusBanner) {
+        homeStatusBanner.textContent = "";
+        homeStatusBanner.classList.add("hidden");
+      }
+    }
 
     const errBanner = $("#bt-error-banner");
     const homeErrBanner = $("#banner-error-note");
@@ -520,7 +543,7 @@
       }
     }
 
-    renderBluetoothDevices(bluetooth.paired_devices || [], device.mac_address, isLive);
+    renderBluetoothDevices(bluetooth.paired_devices || [], device.mac_address, isLive, isBusy);
     renderTxLog(bluetooth.tx_log || []);
   }
 
@@ -546,13 +569,13 @@
     });
   }
 
-  function renderBluetoothDevices(devices, activeMac, isLive) {
+  function renderBluetoothDevices(devices, activeMac, isLive, isBusy) {
     const list = $("#bt-devices-list");
     list.innerHTML = "";
     if (!devices.length) {
       const empty = document.createElement("div");
       empty.className = "tx-log-item";
-      empty.textContent = "No paired Bluetooth devices found in BlueZ. Pair and connect your earbuds in Linux Bluetooth settings, then click Scan BlueZ.";
+      empty.textContent = "No Bluetooth devices found yet. Open your earbuds case (or enter pairing mode) and click Scan Nearby or Scan & Connect.";
       list.appendChild(empty);
       return;
     }
@@ -568,7 +591,10 @@
 
       const metaDiv = document.createElement("div");
       metaDiv.className = "bt-device-meta";
-      const statusLabel = d.connected ? "Connected in BlueZ" : "Paired";
+      const isPaired = d.paired !== false;
+      const statusLabel = d.connected
+        ? "Connected in BlueZ"
+        : (isPaired ? "Paired" : "Nearby (unpaired)");
       const supportTag = d.supported ? " · Xiaomi/Redmi" : "";
       metaDiv.textContent = `${d.address} · ${statusLabel}${supportTag}`;
 
@@ -576,20 +602,46 @@
       infoWrap.appendChild(metaDiv);
 
       const isThisActive = isLive && activeMac && d.address.toUpperCase() === activeMac.toUpperCase();
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "bt-device-actions";
+
+      if (isPaired && !isThisActive) {
+        const repairBtn = document.createElement("button");
+        repairBtn.type = "button";
+        repairBtn.disabled = Boolean(isBusy);
+        repairBtn.className = "mi-pill-btn";
+        repairBtn.title = "Forget old BlueZ pairing and pair again (put earbuds in pairing mode first)";
+        repairBtn.textContent = "Re-pair";
+        repairBtn.addEventListener("click", () => runAction(async () => {
+          showToast(`Re-pairing ${d.name}... keep earbuds in pairing mode`);
+          const st = await apiPost("/api/bluetooth/connect", {
+            address: d.address,
+            name: d.name,
+            force_repair: true,
+          });
+          renderState(st);
+          if (st.bluetooth.last_error) showToast(st.bluetooth.last_error);
+          else showToast(`Re-paired & connected to ${st.device.name}`);
+        }));
+        actionsWrap.appendChild(repairBtn);
+      }
+
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.disabled = Boolean(isBusy);
       btn.className = `mi-pill-btn ${isThisActive ? "" : (d.supported ? "primary" : "")}`;
-      btn.textContent = isThisActive ? "Connected" : "Connect";
+      btn.textContent = isThisActive ? "Connected" : (isPaired ? "Connect" : "Pair & Connect");
       btn.addEventListener("click", () => runAction(async () => {
-        showToast(`Connecting to ${d.name}...`);
+        showToast(isPaired ? `Connecting to ${d.name}...` : `Pairing & connecting to ${d.name}...`);
         const st = await apiPost("/api/bluetooth/connect", { address: d.address, name: d.name });
         renderState(st);
         if (st.bluetooth.last_error) showToast(st.bluetooth.last_error);
         else showToast(`Connected to ${st.device.name}`);
       }));
 
+      actionsWrap.appendChild(btn);
       item.appendChild(infoWrap);
-      item.appendChild(btn);
+      item.appendChild(actionsWrap);
       list.appendChild(item);
     });
   }
@@ -993,12 +1045,13 @@
 
     // Manage / BlueZ controls
     $("#btn-bt-scan").addEventListener("click", () => runAction(async () => {
-      const res = await apiGet("/api/bluetooth/scan");
+      showToast("Scanning nearby Bluetooth devices (6s)...");
+      const res = await apiGet("/api/bluetooth/scan?active=1");
       renderState(res.state);
-      showToast(`BlueZ scan complete (${res.devices.length} device(s))`);
+      showToast(`Scan complete (${res.devices.length} device(s) found)`);
     }));
     $("#btn-bt-connect").addEventListener("click", () => runAction(async () => {
-      showToast("Connecting via BlueZ RFCOMM + SAFER+...");
+      showToast("Scanning & connecting via BlueZ...");
       const st = await apiPost("/api/bluetooth/connect", {});
       renderState(st);
       if (st.bluetooth.last_error) showToast(st.bluetooth.last_error);

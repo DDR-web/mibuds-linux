@@ -6,7 +6,9 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import pty
 import re
+import selectors
 import socket
 import subprocess
 import threading
@@ -14,7 +16,7 @@ import time
 from typing import Any, Callable, Optional
 
 from controllers.audio import CommuteAudioPlayer
-from .auth_session import AuthPolicy
+from .auth_session import AuthError, AuthPolicy
 from .capabilities import resolve_capabilities
 from .config_transport import parse_config_records
 from .connection import BluetoothConnection
@@ -128,6 +130,18 @@ VALID_COLORS = ("black", "white", "blue")
 VALID_THEME_MODES = ("dark", "light", "custom")
 VALID_THEME_BASES = ("dark", "light")
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+MAC_NAME_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
+XIAOMI_NAME_TOKENS = (
+    "redmi buds",
+    "xiaomi buds",
+    "xiaomi openwear",
+    "xiaomi bone conduction",
+    "redmi airdots",
+    "redmi headphones",
+    "poco buds",
+    "poco pods",
+)
 
 DEFAULT_THEME = {
     "mode": "dark",
@@ -403,6 +417,8 @@ def default_device_state() -> dict[str, Any]:
         "bluetooth": {
             "paired_devices": [],
             "scanning": False,
+            "busy": False,
+            "status_message": "",
             "last_tx_hex": "",
             "last_tx_label": "",
             "tx_log": [],
@@ -478,6 +494,7 @@ class RedmiBuds8ProService:
                         not is_live
                         and not self._manual_disconnect
                         and not self._connecting
+                        and not self._state["bluetooth"]["scanning"]
                     )
                 if is_live:
                     now = time.monotonic()
@@ -667,59 +684,394 @@ class RedmiBuds8ProService:
                     "gestures": caps.supports("gestures") or any(fid in func_ids for fid in (4001, 4002, 4003, 4006, 4011)),
                 }
 
-    # ── BlueZ Discovery & Real RFCOMM Bridge ─────────────────────────────────
-    def scan_bluetooth_devices(self) -> list[dict[str, Any]]:
-        """Query paired and connected BlueZ devices via bluetoothctl."""
+    # ── BlueZ Discovery, Pairing & Direct Connect Bridge ─────────────────────
+    @staticmethod
+    def _run_bluetoothctl(args: list[str], timeout: float = 8.0) -> tuple[int, str]:
+        """Run bluetoothctl non-interactively and return (returncode, cleaned_output)."""
+        env = {**os.environ, "LC_ALL": "C"}
+        proc = subprocess.run(
+            ["bluetoothctl", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+        raw = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        cleaned = ANSI_ESCAPE_RE.sub("", raw).strip()
+        return proc.returncode, cleaned
+
+    @staticmethod
+    def _is_supported_name(name: str) -> bool:
+        if not name or MAC_NAME_RE.match(name.strip()):
+            return False
+        if BluetoothDiscovery._is_supported_device(name):
+            return True
+        lowered = name.casefold()
+        return any(tok in lowered for tok in XIAOMI_NAME_TOKENS)
+
+    def _set_bt_status(self, message: str, *, busy: Optional[bool] = None) -> None:
+        with self._lock:
+            self._state["bluetooth"]["status_message"] = message
+            if busy is not None:
+                self._state["bluetooth"]["busy"] = busy
+
+    def _query_bluez_device_flags(self, address: str) -> dict[str, bool]:
+        """Read live Paired / Trusted / Connected / Classic flags for a specific MAC via bluetoothctl info."""
+        flags = {
+            "exists": False,
+            "paired": False,
+            "trusted": False,
+            "connected": False,
+            "classic": False,
+        }
+        try:
+            rc, out = self._run_bluetoothctl(["info", address], timeout=4.0)
+            if rc != 0 or "not available" in out.casefold():
+                return flags
+            flags["exists"] = True
+            for line in out.splitlines():
+                stripped = line.strip()
+                if stripped == "Paired: yes":
+                    flags["paired"] = True
+                elif stripped == "Trusted: yes":
+                    flags["trusted"] = True
+                elif stripped == "Connected: yes":
+                    flags["connected"] = True
+                elif (
+                    stripped.startswith("Class:")
+                    or "(public)" in stripped
+                    or "0000110b-" in stripped.casefold()
+                ):
+                    flags["classic"] = True
+        except Exception:
+            pass
+        return flags
+
+    def _list_connected_bluez_macs(self) -> Optional[set[str]]:
+        """Return uppercase MACs of currently connected BlueZ devices, or None if unavailable."""
+        try:
+            rc_conn, out_conn = self._run_bluetoothctl(["devices", "Connected"], timeout=3.0)
+            if rc_conn == 0:
+                return set(self._parse_bluetoothctl_device_lines(out_conn).keys())
+        except Exception:
+            pass
+        return None
+
+    def _match_scan_line(
+        self,
+        line: str,
+        *,
+        stop_on_supported: bool = False,
+        stop_on_address: Optional[str] = None,
+    ) -> bool:
+        """Return True if a bluetoothctl discovery output line matches the target device."""
+        cleaned = ANSI_ESCAPE_RE.sub("", line).strip()
+        if not cleaned or "Device " not in cleaned:
+            return False
+        after = cleaned.split("Device ", 1)[1].strip()
+        parts = after.split(" ", 1)
+        if len(parts) < 2:
+            return False
+        mac = parts[0].strip().upper()
+        rest = parts[1].strip()
+        if stop_on_address and mac == stop_on_address.strip().upper():
+            return True
+        if stop_on_supported:
+            if rest.startswith("Name:"):
+                candidate = rest[len("Name:"):].strip()
+                return self._is_supported_name(candidate)
+            if rest.startswith("Alias:"):
+                candidate = rest[len("Alias:"):].strip()
+                return self._is_supported_name(candidate)
+            if "[NEW]" in cleaned and ":" not in rest:
+                return self._is_supported_name(rest)
+        return False
+
+    def _run_bluetoothctl_scan(
+        self,
+        mode: str,
+        seconds: int,
+        *,
+        stop_on_supported: bool = False,
+        stop_on_address: Optional[str] = None,
+    ) -> tuple[int, str, bool]:
+        """Run bluetoothctl scan via PTY for unbuffered early-stop when target device appears."""
+        clamped = max(3, min(12, int(seconds)))
+        if not stop_on_supported and not stop_on_address:
+            try:
+                rc, out = self._run_bluetoothctl(
+                    ["--timeout", str(clamped), "scan", mode],
+                    timeout=max(6, clamped + 4),
+                )
+                return rc, out, False
+            except subprocess.TimeoutExpired:
+                return 0, "", False
+
+        env = {**os.environ, "LC_ALL": "C"}
+        master_fd, slave_fd = pty.openpty()
+        proc: Optional[subprocess.Popen[bytes]] = None
+        sel = selectors.DefaultSelector()
+        collected: list[str] = []
+        matched = False
+        try:
+            proc = subprocess.Popen(
+                ["bluetoothctl", "--timeout", str(clamped), "scan", mode],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+
+            sel.register(master_fd, selectors.EVENT_READ)
+            buf = ""
+            deadline = time.monotonic() + clamped + 1.5
+            while time.monotonic() < deadline:
+                events = sel.select(timeout=0.15)
+                if not events:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                try:
+                    raw = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not raw:
+                    break
+                buf += raw.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    collected.append(line)
+                    if self._match_scan_line(
+                        line,
+                        stop_on_supported=stop_on_supported,
+                        stop_on_address=stop_on_address,
+                    ):
+                        matched = True
+                        break
+                if matched:
+                    # Brief settle so BlueZ finishes caching name/class before terminating scan
+                    time.sleep(0.25)
+                    break
+            if buf.strip():
+                collected.append(buf)
+        finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
+            if slave_fd >= 0:
+                try:
+                    os.close(slave_fd)
+                except Exception:
+                    pass
+            try:
+                os.close(master_fd)
+            except Exception:
+                pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+
+        rc = proc.returncode if proc is not None and proc.returncode is not None else 0
+        out = ANSI_ESCAPE_RE.sub("", "\n".join(collected)).strip()
+        return (0 if matched else rc), out, matched
+
+    def _run_bluez_discovery(
+        self,
+        seconds: int = 6,
+        *,
+        stop_on_supported: bool = False,
+        stop_on_address: Optional[str] = None,
+    ) -> None:
+        """Run short Classic BR/EDR Bluetooth discovery, falling back to generic scan on older BlueZ."""
+        clamped = max(3, min(12, int(seconds)))
+        try:
+            self._run_bluetoothctl(["power", "on"], timeout=3.0)
+        except Exception:
+            pass
+        rc, out, matched = self._run_bluetoothctl_scan(
+            "bredr",
+            clamped,
+            stop_on_supported=stop_on_supported,
+            stop_on_address=stop_on_address,
+        )
+        if matched:
+            return
+        lowered = out.casefold()
+        if rc != 0 or "invalid argument" in lowered or "unknown command" in lowered:
+            self._run_bluetoothctl_scan(
+                "on",
+                clamped,
+                stop_on_supported=stop_on_supported,
+                stop_on_address=stop_on_address,
+            )
+
+    def _reset_bluez_adapter(self, exclude_address: Optional[str] = None) -> bool:
+        """Power-cycle the BlueZ adapter only if no other Bluetooth devices are connected."""
+        connected = self._list_connected_bluez_macs()
+        if connected is None:
+            return False
+        excluded = (exclude_address or "").strip().upper()
+        other_connected = {mac for mac in connected if mac != excluded}
+        if other_connected:
+            return False
+
+        self._set_bt_status("Bluetooth socket error — resetting adapter and retrying...", busy=True)
+        try:
+            rc_off, _ = self._run_bluetoothctl(["power", "off"], timeout=4.0)
+            if rc_off != 0:
+                return False
+            time.sleep(0.8)
+            rc_on, _ = self._run_bluetoothctl(["power", "on"], timeout=5.0)
+            if rc_on != 0:
+                return False
+            time.sleep(0.8)
+            return True
+        except Exception:
+            try:
+                self._run_bluetoothctl(["power", "on"], timeout=4.0)
+            except Exception:
+                pass
+            return False
+
+    @staticmethod
+    def _extract_bluez_error_detail(output: str) -> str:
+        lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+        for line in reversed(lines):
+            lowered = line.casefold()
+            if "failed to" in lowered or "org.bluez.error" in lowered:
+                return line
+        return lines[-1] if lines else ""
+
+    @staticmethod
+    def _is_bluez_socket_error(output: str) -> bool:
+        lowered = (output or "").casefold()
+        return any(
+            tok in lowered
+            for tok in (
+                "br-connection-create-socket",
+                "create-socket",
+                "connection-refused",
+                "permission denied",
+            )
+        )
+
+    @staticmethod
+    def _format_bluez_connect_error(detail: str, *, adapter_reset_tried: bool = False) -> str:
+        lowered = (detail or "").casefold()
+        if any(tok in lowered for tok in ("br-connection-create-socket", "create-socket", "connection-refused", "permission denied")):
+            reset_note = " An automatic Bluetooth adapter reset was also attempted." if adapter_reset_tried else ""
+            return (
+                "Could not connect earbuds via BlueZ (br-connection-create-socket)."
+                f"{reset_note} Common causes: (1) earbuds are already connected to 2 other devices, "
+                "(2) pairing keys are out of sync or the earbuds are in pairing mode while still listed as paired on this PC. "
+                "Disconnect another device, or open the Bluetooth tab and click Re-pair while the earbuds are in pairing mode."
+            )
+        if any(tok in lowered for tok in ("br-connection-page-timeout", "page-timeout", "host is down")):
+            return (
+                "Earbuds did not respond (br-connection-page-timeout). "
+                "Make sure at least one earbud is awake (open the charging case or take an earbud out) and try again."
+            )
+        base = (
+            "Could not connect earbuds via BlueZ. Make sure at least one earbud is awake "
+            "(open the charging case or take an earbud out) and try again."
+        )
+        return f"{base} ({detail})" if detail else base
+
+    def _parse_bluetoothctl_device_lines(self, output: str) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for line in output.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Device "):
+                parts = stripped.split(" ", 2)
+                if len(parts) == 3:
+                    found[parts[1].upper()] = parts[2].strip()
+        return found
+
+    def scan_bluetooth_devices(
+        self,
+        *,
+        active_discovery: bool = False,
+        discovery_seconds: int = 5,
+        stop_on_supported: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query BlueZ paired, connected, and optionally nearby unpaired devices."""
         with self._lock:
             self._state["bluetooth"]["scanning"] = True
-        devices: list[dict[str, Any]] = []
-        env = {**os.environ, "LC_ALL": "C"}
-        try:
-            connected_macs: Optional[set[str]] = None
-            try:
-                conn_out = subprocess.check_output(
-                    ["bluetoothctl", "devices", "Connected"],
-                    text=True,
-                    timeout=3,
-                    stderr=subprocess.DEVNULL,
-                    env=env,
+            if active_discovery:
+                self._state["bluetooth"]["busy"] = True
+                self._state["bluetooth"]["status_message"] = (
+                    "Scanning for nearby Xiaomi/Redmi earbuds..."
+                    if stop_on_supported
+                    else f"Scanning nearby Bluetooth devices ({discovery_seconds}s)..."
                 )
-                connected_macs = set()
-                for line in conn_out.splitlines():
-                    parts = line.strip().split(" ", 2)
-                    if len(parts) >= 2 and parts[0] == "Device":
-                        connected_macs.add(parts[1].upper())
-            except Exception:
-                connected_macs = None
+        devices: list[dict[str, Any]] = []
+        try:
+            if active_discovery:
+                self._run_bluez_discovery(
+                    discovery_seconds,
+                    stop_on_supported=stop_on_supported,
+                )
 
-            output = subprocess.check_output(
-                ["bluetoothctl", "devices"],
-                text=True,
-                timeout=4,
-                stderr=subprocess.DEVNULL,
-                env=env,
+            connected_macs = self._list_connected_bluez_macs()
+
+            paired_macs: Optional[set[str]] = None
+            rc_pair, out_pair = self._run_bluetoothctl(["devices", "Paired"], timeout=3.0)
+            if rc_pair == 0:
+                paired_macs = set(self._parse_bluetoothctl_device_lines(out_pair).keys())
+
+            rc_all, out_all = self._run_bluetoothctl(["devices"], timeout=4.0)
+            all_devs = self._parse_bluetoothctl_device_lines(out_all) if rc_all == 0 else {}
+
+            for mac_upper, name in all_devs.items():
+                if connected_macs is not None:
+                    is_connected = mac_upper in connected_macs
+                else:
+                    is_connected = BluetoothDiscovery.connection_state(mac_upper).get("state") == "connected"
+
+                if paired_macs is not None:
+                    is_paired = mac_upper in paired_macs
+                else:
+                    is_paired = is_connected or self._query_bluez_device_flags(mac_upper)["paired"]
+
+                # Hide unnamed raw-MAC BLE beacons unless already paired/connected
+                if not is_paired and not is_connected and MAC_NAME_RE.match(name.strip()):
+                    continue
+
+                is_supported = self._is_supported_name(name)
+                is_classic = is_paired or is_connected
+                if is_supported and not is_classic:
+                    is_classic = self._query_bluez_device_flags(mac_upper)["classic"]
+
+                devices.append({
+                    "address": mac_upper,
+                    "name": name,
+                    "paired": is_paired,
+                    "connected": is_connected,
+                    "supported": is_supported,
+                    "classic": is_classic,
+                })
+
+            devices.sort(
+                key=lambda d: (
+                    not d["supported"],
+                    not d["connected"],
+                    not d["paired"],
+                    not d["classic"],
+                    d["name"].casefold(),
+                )
             )
-            for line in output.splitlines():
-                parts = line.strip().split(" ", 2)
-                if len(parts) == 3 and parts[0] == "Device":
-                    mac, name = parts[1], parts[2]
-                    if connected_macs is not None:
-                        is_connected = mac.upper() in connected_macs
-                    else:
-                        state_info = BluetoothDiscovery.connection_state(mac)
-                        is_connected = state_info.get("state") == "connected"
-                    lowered = name.casefold()
-                    is_xiaomi_family = any(
-                        tok in lowered
-                        for tok in ("redmi buds", "xiaomi buds", "xiaomi openwear", "poco buds", "poco pods")
-                    )
-                    devices.append({
-                        "address": mac,
-                        "name": name,
-                        "connected": is_connected,
-                        "supported": bool(BluetoothDiscovery._is_supported_device(name)) or is_xiaomi_family,
-                    })
-            devices.sort(key=lambda d: (not d["supported"], not d["connected"], d["name"].casefold()))
         except FileNotFoundError:
             with self._lock:
                 self._state["bluetooth"]["last_error"] = "BlueZ CLI 'bluetoothctl' not found. Install the bluez package."
@@ -729,8 +1081,158 @@ class RedmiBuds8ProService:
 
         with self._lock:
             self._state["bluetooth"]["scanning"] = False
+            if active_discovery and not self._connecting:
+                self._state["bluetooth"]["busy"] = False
+                self._state["bluetooth"]["status_message"] = ""
             self._state["bluetooth"]["paired_devices"] = devices
         return devices
+
+    def _poll_bluez_connected(
+        self,
+        address: str,
+        *,
+        max_checks: int = 8,
+        interval: float = 0.25,
+    ) -> dict[str, bool]:
+        """Poll BlueZ until device reports Connected: yes or max_checks expires."""
+        flags = self._query_bluez_device_flags(address)
+        for _ in range(max(0, max_checks - 1)):
+            if flags["connected"]:
+                break
+            time.sleep(interval)
+            flags = self._query_bluez_device_flags(address)
+        return flags
+
+    def _run_bluez_pair(self, address: str) -> tuple[int, str]:
+        """Pair via bluetoothctl without --timeout so it exits immediately on completion."""
+        try:
+            return self._run_bluetoothctl(
+                ["--agent", "NoInputNoOutput", "pair", address],
+                timeout=20.0,
+            )
+        except subprocess.TimeoutExpired:
+            return (1, "Failed to pair: timed out waiting for earbuds")
+
+    def _run_bluez_connect(self, address: str) -> tuple[int, str]:
+        """Connect via bluetoothctl without --timeout so it exits immediately on completion."""
+        try:
+            return self._run_bluetoothctl(["connect", address], timeout=18.0)
+        except subprocess.TimeoutExpired:
+            return (1, "Failed to connect: timed out waiting for BlueZ")
+
+    def _ensure_bluez_paired_and_connected(self, address: str, *, force_repair: bool = False) -> bool:
+        """Ensure device is paired, trusted, and connected in BlueZ.
+
+        Returns True if a fresh BlueZ pair/connect occurred so callers can allow
+        extra SDP settle time before opening RFCOMM.
+        """
+        fresh_link = False
+
+        try:
+            self._run_bluetoothctl(["power", "on"], timeout=3.0)
+        except Exception:
+            pass
+
+        if force_repair:
+            self._set_bt_status("Removing previous BlueZ pairing...", busy=True)
+            try:
+                self._run_bluetoothctl(["remove", address], timeout=6.0)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            try:
+                self._run_bluetoothctl(["pairable", "on"], timeout=3.0)
+            except Exception:
+                pass
+            self._set_bt_status("Scanning for earbuds in pairing mode...", busy=True)
+            self._run_bluez_discovery(6, stop_on_address=address)
+            fresh_link = True
+
+        flags = self._query_bluez_device_flags(address)
+
+        if not flags["paired"]:
+            try:
+                self._run_bluetoothctl(["pairable", "on"], timeout=3.0)
+            except Exception:
+                pass
+            if not flags["exists"]:
+                self._set_bt_status("Scanning for earbuds in pairing mode...", busy=True)
+                self._run_bluez_discovery(5, stop_on_address=address)
+
+            self._set_bt_status("Pairing earbuds via BlueZ...", busy=True)
+            rc, out = self._run_bluez_pair(address)
+            lowered = out.casefold()
+            if rc != 0 and "alreadyexists" not in lowered and "pairing successful" not in lowered:
+                if "not available" in lowered:
+                    self._set_bt_status("Re-scanning to locate earbuds for pairing...", busy=True)
+                    self._run_bluez_discovery(5, stop_on_address=address)
+                    rc, out = self._run_bluez_pair(address)
+                    lowered = out.casefold()
+                elif self._is_bluez_socket_error(out) and self._reset_bluez_adapter(exclude_address=address):
+                    try:
+                        self._run_bluetoothctl(["pairable", "on"], timeout=3.0)
+                    except Exception:
+                        pass
+                    self._run_bluez_discovery(5, stop_on_address=address)
+                    self._set_bt_status("Retrying BlueZ pairing...", busy=True)
+                    rc, out = self._run_bluez_pair(address)
+                    lowered = out.casefold()
+
+            flags = self._query_bluez_device_flags(address)
+            if not flags["paired"] and "pairing successful" not in lowered and "alreadyexists" not in lowered:
+                detail = self._extract_bluez_error_detail(out)
+                base = (
+                    "Could not pair earbuds via BlueZ. Put your earbuds in pairing mode "
+                    "(open the case and hold the pairing button until the LED blinks white) and try again."
+                )
+                raise RuntimeError(f"{base} ({detail})" if detail else base)
+            fresh_link = True
+
+        if not flags["trusted"]:
+            try:
+                self._run_bluetoothctl(["trust", address], timeout=5.0)
+            except Exception:
+                pass
+
+        if not flags["connected"]:
+            self._set_bt_status("Connecting earbuds to PC via BlueZ...", busy=True)
+            rc, out = self._run_bluez_connect(address)
+            lowered_out = out.casefold()
+            in_progress = "inprogress" in lowered_out or "br-connection-busy" in lowered_out
+            connect_failed_explicitly = ("failed to connect" in lowered_out) and not in_progress
+            flags = self._poll_bluez_connected(
+                address,
+                max_checks=10 if in_progress else (1 if connect_failed_explicitly else 6),
+                interval=0.25,
+            )
+
+            adapter_reset_tried = False
+            if not flags["connected"] and self._is_bluez_socket_error(out):
+                if self._reset_bluez_adapter(exclude_address=address):
+                    adapter_reset_tried = True
+                    self._set_bt_status("Retrying BlueZ connection after adapter reset...", busy=True)
+                    rc, out = self._run_bluez_connect(address)
+                    retry_lower = out.casefold()
+                    retry_failed_explicitly = "failed to connect" in retry_lower and "inprogress" not in retry_lower
+                    flags = self._poll_bluez_connected(
+                        address,
+                        max_checks=2 if retry_failed_explicitly else 6,
+                        interval=0.25,
+                    )
+
+            if not flags["connected"]:
+                detail = self._extract_bluez_error_detail(out)
+                raise RuntimeError(
+                    self._format_bluez_connect_error(detail, adapter_reset_tried=adapter_reset_tried)
+                )
+            fresh_link = True
+
+        if fresh_link:
+            # Brief settle for BlueZ profile/SDP registration (RFCOMM loop also retries)
+            self._set_bt_status("Waiting for earbud services (SDP)...", busy=True)
+            time.sleep(0.6)
+
+        return fresh_link
 
     def connect_bluetooth(
         self,
@@ -738,17 +1240,27 @@ class RedmiBuds8ProService:
         device_name: Optional[str] = None,
         *,
         auto: bool = False,
+        allow_bluez_connect: bool = True,
+        allow_active_scan: bool = True,
+        force_repair: bool = False,
     ) -> dict[str, Any]:
-        """Open real BlueZ RFCOMM + SAFER+ auth session and start RCSP listener."""
+        """Connect earbuds directly via BlueZ (pair/trust/connect if needed) and open RFCOMM + SAFER+."""
         with self._lock:
             if not auto:
                 self._manual_disconnect = False
             if self._connecting:
                 return deepcopy(self._state)
             self._connecting = True
+            if not auto:
+                self._state["bluetooth"]["busy"] = True
+                self._state["bluetooth"]["last_error"] = ""
+                self._state["bluetooth"]["status_message"] = (
+                    "Re-pairing earbuds via BlueZ..." if force_repair else "Checking Bluetooth devices..."
+                )
 
         try:
-            self.disconnect_bluetooth(manual=False)
+            if self._conn is not None:
+                self.disconnect_bluetooth(manual=False)
 
             target_addr = (address or "").strip() or None
             target_name = (device_name or "").strip() or None
@@ -763,10 +1275,26 @@ class RedmiBuds8ProService:
                     target_name = existing["name"]
 
             if not target_addr:
-                devices = self.scan_bluetooth_devices()
+                devices = self.scan_bluetooth_devices(active_discovery=False)
                 chosen = next((d for d in devices if d["connected"] and d["supported"]), None)
-                if chosen is None:
+                if chosen is None and not auto:
+                    chosen = next((d for d in devices if d["paired"] and d["supported"]), None)
+                if chosen is None and not auto:
                     chosen = next((d for d in devices if d["supported"]), None)
+
+                # If nothing supported is known yet and user clicked Scan & Connect, run fast early-stop discovery!
+                if chosen is None and not auto and allow_active_scan:
+                    devices = self.scan_bluetooth_devices(
+                        active_discovery=True,
+                        discovery_seconds=6,
+                        stop_on_supported=True,
+                    )
+                    chosen = next((d for d in devices if d["connected"] and d["supported"]), None)
+                    if chosen is None:
+                        chosen = next((d for d in devices if d["paired"] and d["supported"]), None)
+                    if chosen is None:
+                        chosen = next((d for d in devices if d["supported"]), None)
+
                 if chosen is not None:
                     target_addr = chosen["address"]
                     target_name = chosen["name"]
@@ -775,25 +1303,63 @@ class RedmiBuds8ProService:
                 with self._lock:
                     if not auto:
                         self._state["bluetooth"]["last_error"] = (
-                            "No paired Xiaomi or Redmi earbuds found in BlueZ. "
-                            "Pair and connect your earbuds in Linux Bluetooth settings first."
+                            "No Xiaomi or Redmi earbuds found. If already paired, open the charging case so they wake up. "
+                            "If not paired yet, put them in pairing mode (hold the case button until the LED blinks) and click Scan & Connect."
                         )
                     return deepcopy(self._state)
 
-            resolved_name = target_name or APP_DEFAULT_NAME
-            conn = BluetoothConnection()
-            try:
-                result = conn.connect(target_addr, device_name=resolved_name, session_policy=AuthPolicy.AUTO)
-            except Exception as exc:
-                friendly_err = self._format_connect_error(exc)
-                with self._lock:
-                    self._state["device"]["mode"] = "disconnected"
-                    self._state["device"]["connected"] = False
-                    self._state["device"]["authenticated"] = False
-                    self._state["device"]["rfcomm_channel"] = None
-                    self._state["bluetooth"]["last_error"] = friendly_err
-                    return deepcopy(self._state)
+            fresh_bluez_link = False
+            if not auto and allow_bluez_connect:
+                try:
+                    fresh_bluez_link = self._ensure_bluez_paired_and_connected(
+                        target_addr,
+                        force_repair=force_repair,
+                    )
+                except Exception as exc:
+                    with self._lock:
+                        self._state["device"]["mode"] = "disconnected"
+                        self._state["device"]["connected"] = False
+                        self._state["device"]["authenticated"] = False
+                        self._state["device"]["rfcomm_channel"] = None
+                        self._state["bluetooth"]["last_error"] = str(exc)
+                        return deepcopy(self._state)
 
+            resolved_name = target_name or APP_DEFAULT_NAME
+            if not auto:
+                self._set_bt_status(f"Opening RFCOMM + SAFER+ for {resolved_name}...", busy=True)
+
+            conn = BluetoothConnection()
+            result = None
+            attempts = 3 if fresh_bluez_link else 1
+            for attempt in range(attempts):
+                try:
+                    result = conn.connect(target_addr, device_name=resolved_name, session_policy=AuthPolicy.AUTO)
+                    break
+                except AuthError as exc:
+                    friendly_err = self._format_connect_error(exc)
+                    with self._lock:
+                        self._state["device"]["mode"] = "disconnected"
+                        self._state["device"]["connected"] = False
+                        self._state["device"]["authenticated"] = False
+                        self._state["device"]["rfcomm_channel"] = None
+                        self._state["bluetooth"]["last_error"] = friendly_err
+                        return deepcopy(self._state)
+                except Exception as exc:
+                    if attempt + 1 < attempts:
+                        self._set_bt_status("Waiting for earbud RFCOMM service...", busy=True)
+                        time.sleep(1.0 + attempt * 0.5)
+                        conn = BluetoothConnection()
+                        continue
+                    friendly_err = self._format_connect_error(exc)
+                    with self._lock:
+                        self._state["device"]["mode"] = "disconnected"
+                        self._state["device"]["connected"] = False
+                        self._state["device"]["authenticated"] = False
+                        self._state["device"]["rfcomm_channel"] = None
+                        self._state["bluetooth"]["last_error"] = friendly_err
+                        return deepcopy(self._state)
+
+            assert result is not None
             with self._lock:
                 self._conn = conn
                 self._running = True
@@ -815,6 +1381,8 @@ class RedmiBuds8ProService:
                     "rfcomm",
                 )
 
+            if fresh_bluez_link:
+                threading.Thread(target=self.scan_bluetooth_devices, daemon=True).start()
             self._listener_thread = threading.Thread(target=self._rx_loop, args=(conn,), daemon=True)
             self._listener_thread.start()
             threading.Thread(target=self._query_initial_device_state, daemon=True).start()
@@ -822,6 +1390,8 @@ class RedmiBuds8ProService:
         finally:
             with self._lock:
                 self._connecting = False
+                self._state["bluetooth"]["busy"] = False
+                self._state["bluetooth"]["status_message"] = ""
 
     @staticmethod
     def _format_connect_error(exc: Exception) -> str:

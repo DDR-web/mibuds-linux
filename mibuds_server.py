@@ -10,7 +10,7 @@ import mimetypes
 from pathlib import Path
 import threading
 from typing import Any, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from controllers.bluetooth.redmi_buds_8_pro import RedmiBuds8ProService
 
@@ -85,7 +85,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/bluetooth/scan":
-            devices = self.server.service.scan_bluetooth_devices()
+            query = parse_qs(parsed.query)
+            active = query.get("active", ["0"])[0] in ("1", "true", "yes")
+            devices = self.server.service.scan_bluetooth_devices(active_discovery=active)
             self._send_json(HTTPStatus.OK, {"devices": devices, "state": self.server.service.get_state()})
             return
 
@@ -174,7 +176,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/battery/refresh":
                 state = svc.refresh_battery()
             elif path == "/api/bluetooth/connect":
-                state = svc.connect_bluetooth(body.get("address"), device_name=body.get("name"))
+                state = svc.connect_bluetooth(
+                    body.get("address"),
+                    device_name=body.get("name"),
+                    force_repair=bool(body.get("force_repair", False)),
+                )
             elif path == "/api/bluetooth/disconnect":
                 state = svc.disconnect_bluetooth(manual=True)
             elif path == "/api/logs/clear":

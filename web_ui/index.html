@@ -197,9 +197,9 @@
               <div class="connect-banner-copy">
                 <div class="row-title">Connect your Xiaomi or Redmi earbuds</div>
                 <div class="row-subtitle">
-                  1. Pair and connect your earbuds in your Linux Bluetooth settings.<br />
-                  2. Click <strong>Scan &amp; Connect</strong> to bind the BlueZ RFCOMM control channel.
+                  Open the charging case (or hold the case button for pairing mode if new) and click <strong>Scan &amp; Connect</strong> — MiBuds Linux pairs and connects directly via BlueZ.
                 </div>
+                <div id="banner-status-note" class="bt-status-banner hidden"></div>
                 <div id="banner-error-note" class="bt-error-banner hidden"></div>
               </div>
               <div class="connect-banner-actions">
@@ -710,8 +710,8 @@
           </header>
           <div class="pane-scroll card-list-scroll">
             <section class="card faq-card">
-              <div class="faq-q">How do I connect my earbuds on Linux (Ubuntu / Zorin OS)?</div>
-              <div class="faq-a">First pair and connect your earbuds normally in your system Bluetooth settings. Then launch Xiaomi Earbuds — it detects connected Xiaomi/Redmi models in BlueZ, discovers the MIUI SPP RFCOMM channel dynamically, and completes SAFER+ authentication automatically.</div>
+              <div class="faq-q">How do I connect or pair my earbuds on Linux?</div>
+              <div class="faq-a">Open the charging case and click <strong>Scan &amp; Connect</strong> (or <strong>Scan Nearby</strong> in the Bluetooth tab). If your earbuds are already paired with your PC, MiBuds Linux connects them via BlueZ automatically. If they are not paired yet, hold the case button until the LED blinks white and MiBuds Linux will discover, pair, trust, and connect them directly.</div>
             </section>
             <section class="card faq-card">
               <div class="faq-q">Why does the app say "Connection refused" while earbuds are connected to my PC?</div>
@@ -782,11 +782,12 @@
 
             <section class="card menu-group-card bt-actions-card">
               <div class="bt-btn-row">
-                <button id="btn-bt-scan" class="mi-pill-btn" type="button">Scan BlueZ</button>
-                <button id="btn-bt-connect" class="mi-pill-btn primary" type="button">Connect</button>
+                <button id="btn-bt-scan" class="mi-pill-btn" type="button">Scan Nearby</button>
+                <button id="btn-bt-connect" class="mi-pill-btn primary" type="button">Scan &amp; Connect</button>
                 <button id="btn-bt-disconnect" class="mi-pill-btn danger hidden" type="button">Disconnect</button>
                 <button id="btn-bt-battery" class="mi-pill-btn" type="button">Read Info</button>
               </div>
+              <div id="bt-status-banner" class="bt-status-banner hidden"></div>
               <div id="bt-error-banner" class="bt-error-banner hidden"></div>
               <div id="bt-devices-list" class="bt-devices-list"></div>
             </section>
